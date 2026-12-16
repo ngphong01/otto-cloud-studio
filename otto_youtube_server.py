@@ -499,6 +499,206 @@ async def handle_apk(_request: web.Request) -> web.StreamResponse:
     )
 
 
+def _cors_headers() -> dict[str, str]:
+    return {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Remote-Key",
+    }
+
+
+REMOTE_KEY = os.environ.get("OTTO_REMOTE_KEY", "phong-otto").strip() or "phong-otto"
+REMOTE_ROBOTS: dict[str, dict[str, Any]] = {}
+REMOTE_PENDING: dict[str, asyncio.Future] = {}
+REMOTE_CMD_SEQ = 0
+
+
+def _check_remote_key(request: web.Request) -> str | None:
+    key = (
+        request.query.get("key")
+        or request.headers.get("X-Remote-Key")
+        or ""
+    ).strip()
+    if key != REMOTE_KEY:
+        return None
+    return key
+
+
+async def handle_remote_options(_request: web.Request) -> web.Response:
+    return web.Response(status=204, headers=_cors_headers())
+
+
+async def handle_remote_ws(request: web.Request) -> web.WebSocketResponse:
+    key = _check_remote_key(request)
+    if not key:
+        return web.Response(status=403, text="invalid remote key")
+
+    ws = web.WebSocketResponse(heartbeat=25.0, max_msg_size=65536)
+    await ws.prepare(request)
+
+    prev = REMOTE_ROBOTS.get(key)
+    if prev and prev.get("ws") and not prev["ws"].closed:
+        try:
+            await prev["ws"].close()
+        except Exception:
+            pass
+
+    now = time.time()
+    entry: dict[str, Any] = {
+        "ws": ws,
+        "status": prev.get("status", {}) if prev else {},
+        "connected_at": now,
+        "last_seen": now,
+        "peer": request.remote or "",
+    }
+    REMOTE_ROBOTS[key] = entry
+    log.info("Remote robot CONNECTED (key=%s peer=%s)", key, entry["peer"])
+
+    try:
+        async for msg in ws:
+            entry["last_seen"] = time.time()
+            if msg.type == web.WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                except Exception:
+                    continue
+                mtype = data.get("type")
+                if mtype == "status":
+                    st = data.get("data")
+                    if isinstance(st, dict):
+                        entry["status"] = st
+                elif mtype == "ack":
+                    cid = str(data.get("id", ""))
+                    fut = REMOTE_PENDING.pop(cid, None)
+                    if fut and not fut.done():
+                        fut.set_result(data)
+            elif msg.type == web.WSMsgType.ERROR:
+                log.warning("Remote WS error: %s", ws.exception())
+    finally:
+        if REMOTE_ROBOTS.get(key) is entry:
+            entry["ws"] = None
+        log.info("Remote robot DISCONNECTED (key=%s)", key)
+
+    return ws
+
+
+async def handle_remote_status(request: web.Request) -> web.Response:
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+
+    entry = REMOTE_ROBOTS.get(key)
+    now = time.time()
+    ws = entry.get("ws") if entry else None
+    online = bool(ws is not None and not ws.closed and (now - entry.get("last_seen", 0)) < 65)
+    return web.json_response(
+        {
+            "ok": True,
+            "online": online,
+            "last_seen_sec": round(now - entry["last_seen"], 1) if entry else None,
+            "status": entry.get("status", {}) if entry else {},
+        },
+        headers=_cors_headers(),
+    )
+
+
+async def handle_remote_cmd(request: web.Request) -> web.Response:
+    global REMOTE_CMD_SEQ
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+
+    entry = REMOTE_ROBOTS.get(key)
+    ws = entry.get("ws") if entry else None
+    if ws is None or ws.closed:
+        return web.json_response(
+            {"ok": False, "online": False, "error": "robot_offline"},
+            status=503,
+            headers=_cors_headers(),
+        )
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
+
+    path = str(payload.get("path", "")).strip()
+    body = payload.get("body")
+    if not path.startswith("/api/"):
+        return web.json_response({"ok": False, "error": "invalid_path"}, status=400, headers=_cors_headers())
+
+    REMOTE_CMD_SEQ += 1
+    cid = f"c{REMOTE_CMD_SEQ}"
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+    REMOTE_PENDING[cid] = fut
+
+    try:
+        await ws.send_str(json.dumps({"id": cid, "path": path, "body": body if body is not None else {}}, ensure_ascii=False))
+        ack = await asyncio.wait_for(fut, timeout=6.0)
+        return web.json_response(
+            {"ok": bool(ack.get("ok", True)), "delivered": True, "data": ack.get("data")},
+            headers=_cors_headers(),
+        )
+    except asyncio.TimeoutError:
+        REMOTE_PENDING.pop(cid, None)
+        return web.json_response({"ok": True, "delivered": True, "queued": True}, headers=_cors_headers())
+    except Exception as exc:
+        REMOTE_PENDING.pop(cid, None)
+        return web.json_response({"ok": False, "error": str(exc)}, status=502, headers=_cors_headers())
+
+
+REMOTE_WEB_HTML = """<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><title>Otto Cloud Remote 4G</title>
+<style>body{margin:0;background:#070b14;color:#eef6ff;font-family:system-ui,sans-serif;padding:14px;max-width:460px;margin:auto}
+.hd{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.st{padding:4px 10px;border-radius:99px;font-size:12px;font-weight:700;background:#1e293b}
+.on{background:#065f46;color:#6ee7b7}.off{background:#7f1d1d;color:#fca5a5}.card{background:#0f172a;border:1px solid #1e3a5f;border-radius:14px;padding:12px;margin-bottom:12px}
+h3{margin:0 0 8px;font-size:13px;color:#38bdf8;text-transform:uppercase}.g3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.g2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+button{background:#172540;color:#eef6ff;border:1px solid #28456d;border-radius:10px;padding:11px 6px;font-weight:700;cursor:pointer}
+button:active{transform:scale(.96)}.p{background:#0284c7;border-color:#38bdf8}.d{background:#dc2626;border-color:#f87171}.ok{background:#059669;border-color:#34d399}
+input{width:100%;box-sizing:border-box;background:#070b14;color:#fff;border:1px solid #334155;border-radius:10px;padding:10px;margin-bottom:8px}
+#log{font-size:12px;color:#94a3b8;text-align:center;min-height:18px}</style></head><body>
+<div class="hd"><div><b>OTTO REMOTE 4G</b><div style="font-size:11px;color:#94a3b8">AI crack boi Phong</div></div><span id="st" class="st off">OFFLINE</span></div>
+<div id="log">Dang kiem tra ket noi Otto...</div>
+<div class="card"><h3>Di Chuyen &amp; Noi</h3><div class="g3">
+<div></div><button onclick="cmd('/api/action',{action:'walk',steps:3,speed:800,direction:1,amount:24})">TIEN</button><div></div>
+<button onclick="cmd('/api/action',{action:'turn',steps:3,speed:820,direction:1,amount:24})">TRAI</button>
+<button class="d" onclick="cmd('/api/action',{action:'stop'})">STOP</button>
+<button onclick="cmd('/api/action',{action:'turn',steps:3,speed:820,direction:-1,amount:24})">PHAI</button>
+<button class="ok" onclick="cmd('/api/chat',{})">GOI MIC</button>
+<button onclick="cmd('/api/action',{action:'walk',steps:3,speed:800,direction:-1,amount:24})">LUI</button>
+<button class="p" onclick="cmd('/api/action',{action:'home'})">HOME</button></div></div>
+<div class="card"><h3>22 Mat EMO (Bam La Dien)</h3><div class="g3">
+<button class="d" onclick="cmd('/api/emotion',{emotion:'furious'})">Noi Dien</button>
+<button onclick="cmd('/api/emotion',{emotion:'sulk'})">Doi Hon</button>
+<button class="d" onclick="cmd('/api/emotion',{emotion:'dead'})">Xiu X_X</button>
+<button class="ok" onclick="cmd('/api/emotion',{emotion:'smug'})">Cuoi Deu</button>
+<button onclick="cmd('/api/emotion',{emotion:'scared'})">Hoang So</button>
+<button class="p" onclick="cmd('/api/emotion',{emotion:'pleading'})">Mat Cun</button>
+<button class="p" onclick="cmd('/api/emotion',{emotion:'loving'})">Tha Tim</button>
+<button class="p" onclick="cmd('/api/emotion',{emotion:'laughing'})">Cuoi Lan</button>
+<button onclick="cmd('/api/emotion',{emotion:'cool'})">Ngau Loi</button></div></div>
+<div class="card"><h3>Nhay &amp; Phat Nhac Tu Xa</h3>
+<input id="song" placeholder="Nhap ten bai hat (VD: Shape of You, Lac Troi, lofi)">
+<div class="g2"><button class="p" onclick="cmd('/api/music',{action:'play',song:document.getElementById('song').value||'Shape of You'})">Phat Nhac</button>
+<button class="d" onclick="cmd('/api/music',{action:'stop'})">Tat Nhac</button>
+<button onclick="cmd('/api/action',{action:'hiphop',steps:3,speed:640,amount:22})">Hip-Hop</button>
+<button onclick="cmd('/api/action',{action:'party',steps:3,speed:520,amount:22})">Party Rave</button>
+<button onclick="cmd('/api/soul',{volume:35})">Loa Nho (35%)</button>
+<button onclick="cmd('/api/soul',{volume:75})">Loa To (75%)</button></div></div>
+<script>const KEY=new URLSearchParams(location.search).get('key')||'phong-otto';
+async function sync(){try{const r=await fetch('/remote/status?key='+encodeURIComponent(KEY));const d=await r.json();const el=document.getElementById('st');
+if(d.online){el.textContent='ONLINE | Pin '+(d.status?.battery??'--')+'%';el.className='st on';document.getElementById('log').textContent='IP nha: '+(d.status?.ip||'-')+' | Mat: '+(d.status?.emotion||'-')+' | Vol: '+(d.status?.volume??'-')+'%';}
+else{el.textContent='OFFLINE';el.className='st off';}}catch(e){}}
+async function cmd(path,body){document.getElementById('log').textContent='Dang gui lenh tu xa...';
+try{const r=await fetch('/remote/cmd?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path,body})});
+const d=await r.json();document.getElementById('log').textContent=d.ok?('Da gui OK: '+path):('Loi: '+(d.error||'offline'));sync();}catch(e){document.getElementById('log').textContent='Loi mang';}}
+sync();setInterval(sync,4000);</script></body></html>"""
+
+
+async def handle_remote_ui(_request: web.Request) -> web.Response:
+    return web.Response(text=REMOTE_WEB_HTML, content_type="text/html", charset="utf-8")
+
+
 def create_app() -> web.Application:
     app = web.Application()
     app.router.add_get("/", handle_health)
@@ -508,6 +708,12 @@ def create_app() -> web.Application:
     app.router.add_get("/proxy", handle_proxy)
     app.router.add_get("/play", handle_play)
     app.router.add_get("/apk", handle_apk)
+    app.router.add_get("/remote", handle_remote_ui)
+    app.router.add_get("/remote/ws", handle_remote_ws)
+    app.router.add_get("/remote/status", handle_remote_status)
+    app.router.add_post("/remote/cmd", handle_remote_cmd)
+    app.router.add_route("OPTIONS", "/remote/status", handle_remote_options)
+    app.router.add_route("OPTIONS", "/remote/cmd", handle_remote_options)
     return app
 
 
