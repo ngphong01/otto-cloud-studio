@@ -152,7 +152,7 @@ def _match_score(query: str, title: str, artist: str = "") -> float:
 
 def _yt_extract_stream(query_or_vid: str, is_vid: bool = False) -> dict[str, Any] | None:
     target = f"https://www.youtube.com/watch?v={query_or_vid}" if is_vid else f"ytsearch1:{query_or_vid}"
-    clients_to_try = [["tv_embedded"], ["tv"], ["android_vr"]]
+    clients_to_try = [["tv_embedded"]] if os.environ.get("RENDER") else [["tv_embedded"], ["tv"], ["android_vr"]]
     for client in clients_to_try:
         opts = {
             "quiet": True,
@@ -449,7 +449,7 @@ async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[s
         yt_task = asyncio.create_task(asyncio.to_thread(_yt_extract_stream, yt_vid, True))
         oe_task = asyncio.create_task(asyncio.to_thread(_fetch_yt_oembed, yt_vid))
         try:
-            yt_r = await asyncio.wait_for(yt_task, timeout=7.0)
+            yt_r = await asyncio.wait_for(yt_task, timeout=3.0 if os.environ.get("RENDER") else 6.0)
         except Exception:
             yt_r = None
         if yt_r and yt_r.get("direct_url"):
