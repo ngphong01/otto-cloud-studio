@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: otto-youtube-cloud
+    runtime: docker
+    plan: free
+    envVars:
+      - key: OTTO_MUSIC_HOST
+        value: 0.0.0.0
+      - key: OTTO_MUSIC_PORT
+        value: "7860"
+    healthCheckPath: /health
