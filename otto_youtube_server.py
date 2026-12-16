@@ -24,6 +24,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import time
@@ -268,22 +269,84 @@ def _search_audius(query: str) -> dict[str, Any] | None:
     return None
 
 
+YT_LINK_RE = re.compile(
+    r"(?:youtube\.com/(?:watch\?[^ ]*?v=|shorts/|embed/|live/)|youtu\.be/)([A-Za-z0-9_-]{11})"
+)
+
+
+def _extract_youtube_id(text: str) -> str | None:
+    m = YT_LINK_RE.search(text or "")
+    return m.group(1) if m else None
+
+
+def _clean_yt_title_for_search(title: str, author: str = "") -> str:
+    s = re.sub(r"\[[^\]]*\]|\([^)]*\)|【[^】]*】", " ", title)
+    s = re.sub(r"\b(official|music video|mv|lyric[s]?|audio|hd|4k|full|prod\.?.*)\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"[|\-_/]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if author and author.lower() not in s.lower() and len(s) < 28:
+        au = re.sub(r"\s*-\s*Topic$|\s*Official$", "", author, flags=re.IGNORECASE).strip()
+        if au:
+            s = f"{s} {au}"
+    return s or title
+
+
+def _fetch_yt_oembed(vid: str) -> tuple[str, str] | None:
+    try:
+        u = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid}&format=json"
+        d = _http_get_json(u, timeout=3.5)
+        t = str(d.get("title") or "").strip()
+        a = str(d.get("author_name") or "").strip()
+        if t:
+            return (t, a)
+    except Exception:
+        pass
+    return None
+
+
 async def _resolve_best_song_async(query: str) -> dict[str, Any] | None:
-    """Race fast REST music catalogs with FIRST_COMPLETED (<0.5s!), falling back to YouTube only on miss."""
-    def _wrap(res: dict[str, Any]) -> dict[str, Any]:
-        if res.get("needs_transcode"):
-            tok = secrets.token_hex(6)
-            PROXY_URL_CACHE[tok] = (time.time(), res["direct_url"])
-            audio_url = f"/proxy?id={tok}"
-        else:
-            audio_url = res["direct_url"]
+    """Resolve YouTube links OR race fast music catalogs (<0.5s!), routing through Studio EQ + Seek proxy."""
+    def _wrap(res: dict[str, Any], override_title: str = "") -> dict[str, Any]:
+        # Always proxy through /proxy?id=... so ALL tracks get Studio Micro-Speaker EQ + ?ss= instant seeking!
+        tok = secrets.token_hex(6)
+        PROXY_URL_CACHE[tok] = (time.time(), res["direct_url"])
         return {
-            "title": res["title"],
+            "title": override_title or res["title"],
             "artist": res["artist"],
             "duration": res["duration"],
-            "audio_url": audio_url,
+            "audio_url": f"/proxy?id={tok}",
             "source": res["source"],
+            "seekable": True,
         }
+
+    # 0. Direct YouTube Link support (youtube.com/watch?v=..., youtu.be/..., music.youtube.com/..., shorts/...)
+    yt_vid = _extract_youtube_id(query)
+    if yt_vid:
+        log.info("Detected YouTube link video_id=%s", yt_vid)
+        yt_task = asyncio.create_task(asyncio.to_thread(_yt_extract_stream, yt_vid, True))
+        oe_task = asyncio.create_task(asyncio.to_thread(_fetch_yt_oembed, yt_vid))
+        try:
+            yt_r = await asyncio.wait_for(yt_task, timeout=5.5)
+        except Exception:
+            yt_r = None
+        if yt_r and yt_r.get("direct_url"):
+            oe_task.cancel()
+            return _wrap(yt_r)
+        # Fallback if Render datacenter IP hits YouTube bot gate: use oEmbed title -> instant studio match!
+        try:
+            oe = await asyncio.wait_for(oe_task, timeout=2.5)
+        except Exception:
+            oe = None
+        if oe:
+            yt_title, yt_author = oe
+            clean_q = _clean_yt_title_for_search(yt_title, yt_author)
+            log.info("YouTube oEmbed '%s' -> searching studio audio: '%s'", yt_title, clean_q)
+            matched = await _resolve_best_song_async(clean_q)
+            if matched:
+                matched["title"] = yt_title
+                matched["source"] = f"youtube+{matched['source']}"
+                return matched
+        return None
 
     async def run_engine(fn, name: str, timeout_s: float):
         try:
@@ -312,14 +375,12 @@ async def _resolve_best_song_async(query: str) -> dict[str, Any] | None:
             name, res = t.result()
             if not res:
                 continue
-            # Return IMMEDIATELY on preferred engine OR if non-VN query hits any fast engine!
             if name == preferred or (not has_vn and res):
                 for p in pending:
                     p.cancel()
                 return _wrap(res)
             if fallback_res is None:
                 fallback_res = res
-                # For VN queries where JioSaavn/Audius responded first, wait max 0.45s more for ZingMP3
                 deadline = min(deadline, time.time() + 0.45)
 
     for p in pending:
@@ -327,21 +388,12 @@ async def _resolve_best_song_async(query: str) -> dict[str, Any] | None:
     if fallback_res:
         return _wrap(fallback_res)
 
-    # Final fallback: YouTube (yt-dlp)
     try:
         yt_r = await asyncio.wait_for(asyncio.to_thread(_yt_extract_stream, query, False), timeout=7.5)
     except Exception:
         yt_r = None
     if yt_r:
-        tok = secrets.token_hex(6)
-        PROXY_URL_CACHE[tok] = (time.time(), yt_r["direct_url"])
-        return {
-            "title": yt_r["title"],
-            "artist": yt_r["artist"],
-            "duration": yt_r["duration"],
-            "audio_url": f"/proxy?id={tok}",
-            "source": "youtube",
-        }
+        return _wrap(yt_r)
     return None
 
 
@@ -414,7 +466,23 @@ async def handle_stream_pcm(request: web.Request) -> web.Response:
     return web.json_response(payload)
 
 
-async def _stream_ffmpeg_mp3(request: web.Request, media_url: str, label: str) -> web.StreamResponse:
+STUDIO_EQ_FILTER = (
+    "highpass=f=135,"
+    "equalizer=f=230:t=q:w=1.1:g=3.2,"
+    "equalizer=f=1800:t=q:w=1.0:g=1.6,"
+    "equalizer=f=4500:t=q:w=1.4:g=-2.5,"
+    "lowpass=f=12500,"
+    "acompressor=threshold=-14dB:ratio=2.8:attack=10:release=120:makeup=1.8,"
+    "alimiter=limit=0.88"
+)
+
+
+async def _stream_ffmpeg_mp3(
+    request: web.Request,
+    media_url: str,
+    label: str,
+    start_sec: int = 0,
+) -> web.StreamResponse:
     ffmpeg_cmd = [
         FFMPEG_BIN,
         "-hide_banner",
@@ -434,13 +502,19 @@ async def _stream_ffmpeg_mp3(request: web.Request, media_url: str, label: str) -
         "1",
         "-reconnect_delay_max",
         "2",
+    ]
+    if start_sec > 0:
+        ffmpeg_cmd += ["-ss", str(start_sec)]
+    ffmpeg_cmd += [
         "-i",
         media_url,
         "-vn",
+        "-af",
+        STUDIO_EQ_FILTER,
         "-acodec",
         "libmp3lame",
         "-b:a",
-        "96k",
+        "128k",
         "-ar",
         "44100",
         "-ac",
@@ -451,7 +525,7 @@ async def _stream_ffmpeg_mp3(request: web.Request, media_url: str, label: str) -
         "mp3",
         "pipe:1",
     ]
-    log.info("Transcoding fast MP3 stream [%s]", label)
+    log.info("Studio EQ MP3 stream [%s] ss=%ds", label, start_sec)
     proc = await asyncio.create_subprocess_exec(
         *ffmpeg_cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -496,16 +570,24 @@ async def _stream_ffmpeg_mp3(request: web.Request, media_url: str, label: str) -
 
 async def handle_proxy(request: web.Request) -> web.StreamResponse:
     tok = request.query.get("id", "").strip()
+    try:
+        ss = max(0, int(request.query.get("ss", "0")))
+    except ValueError:
+        ss = 0
     entry = PROXY_URL_CACHE.get(tok)
     if not entry or (time.time() - entry[0]) > URL_TTL_SEC:
         return web.Response(status=404, text="stream expired")
-    return await _stream_ffmpeg_mp3(request, entry[1], f"proxy:{tok}")
+    return await _stream_ffmpeg_mp3(request, entry[1], f"proxy:{tok}", start_sec=ss)
 
 
 async def handle_play(request: web.Request) -> web.StreamResponse:
     vid = request.query.get("v", "").strip()
     if not vid or len(vid) > 32:
         return web.Response(status=400, text="invalid video id")
+    try:
+        ss = max(0, int(request.query.get("ss", "0")))
+    except ValueError:
+        ss = 0
     cached = YT_URL_CACHE.get(vid)
     media_url = cached[1] if (cached and (time.time() - cached[0]) < URL_TTL_SEC) else None
     if not media_url:
@@ -513,7 +595,7 @@ async def handle_play(request: web.Request) -> web.StreamResponse:
         media_url = res["direct_url"] if res else None
     if not media_url:
         return web.Response(status=502, text="youtube stream unavailable")
-    return await _stream_ffmpeg_mp3(request, media_url, f"yt:{vid}")
+    return await _stream_ffmpeg_mp3(request, media_url, f"yt:{vid}", start_sec=ss)
 
 
 async def handle_apk(_request: web.Request) -> web.StreamResponse:
