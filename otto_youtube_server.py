@@ -245,19 +245,22 @@ def _search_soundcloud(query: str) -> dict[str, Any] | None:
     opts = {
         "quiet": True,
         "no_warnings": True,
-        "format": "bestaudio/best",
+        "format": "http_mp3_1_0/bestaudio[protocol=https]/bestaudio/best",
         "noplaylist": True,
         "socket_timeout": 5,
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"scsearch3:{query}", download=False)
+            info = ydl.extract_info(f"scsearch4:{query}", download=False)
             entries = [e for e in (info.get("entries") or []) if e and e.get("url")]
             best: dict[str, Any] | None = None
             best_score = -1.0
             for e in entries:
                 dur = int(e.get("duration") or 0)
-                if dur < 35:
+                eurl = str(e.get("url") or "")
+                eurl_low = eurl.lower()
+                # Skip SoundCloud Go+ 30s previews or very short clips
+                if dur < 35 or "/preview/" in eurl_low or "preview_mp3" in eurl_low:
                     continue
                 title = str(e.get("title") or "")
                 artist = str(e.get("uploader") or "SoundCloud")
@@ -268,7 +271,7 @@ def _search_soundcloud(query: str) -> dict[str, Any] | None:
                         "title": title or query,
                         "artist": artist,
                         "duration": dur or 210,
-                        "direct_url": e["url"],
+                        "direct_url": eurl,
                         "http_headers": dict(e.get("http_headers") or {}),
                         "match_score": sc,
                         "source": "soundcloud",
@@ -668,8 +671,9 @@ def _download_googlevideo_cached(
     cache_key: str,
     media_url: str,
     extra_headers: dict[str, str] | None = None,
+    max_cache_bytes: int = 8 * 1024 * 1024,
 ) -> str | None:
-    """Download YouTube googlevideo stream via Python Range HTTP (0.08s/256KB, bypasses ffmpeg 403!) into local temp cache."""
+    """Download short/normal YouTube googlevideo audio (<=8MB) into local temp cache; longer mixes stream live via pipe."""
     now = time.time()
     cached = LOCAL_MEDIA_CACHE.get(cache_key)
     if cached and (now - cached[0]) < URL_TTL_SEC and os.path.isfile(cached[1]) and os.path.getsize(cached[1]) > 4096:
@@ -693,7 +697,6 @@ def _download_googlevideo_cached(
         hdr.update(extra_headers)
     try:
         t0 = time.time()
-        # Fetch in 2MB Range chunks (YouTube serves Range requests at 100x speed!)
         offset = 0
         total_len = None
         chunk_span = 2 * 1024 * 1024
@@ -705,13 +708,20 @@ def _download_googlevideo_cached(
                     end_b = min(end_b, total_len - 1)
                 h["Range"] = f"bytes={offset}-{end_b}"
                 req = urllib.request.Request(media_url, headers=h)
-                with _IPV4_OPENER.open(req, timeout=10) as r:
+                with _IPV4_OPENER.open(req, timeout=8) as r:
                     cr = r.headers.get("Content-Range", "")
                     if "/" in cr:
                         try:
                             total_len = int(cr.rsplit("/", 1)[1])
                         except ValueError:
                             pass
+                    if total_len is not None and total_len > max_cache_bytes:
+                        log.info(
+                            "YouTube stream [%s] is %.1f MB (>8MB) -> switching to live IPv4 Range pipe",
+                            cache_key,
+                            total_len / (1024 * 1024),
+                        )
+                        raise RuntimeError("use_live_pipe")
                     got = 0
                     while True:
                         buf = r.read(65536)
@@ -726,8 +736,8 @@ def _download_googlevideo_cached(
                         break
                     if r.status == 200:
                         break
-                    if offset >= 24 * 1024 * 1024:  # safety cap 24MB (~25 min audio)
-                        break
+                    if offset >= max_cache_bytes:
+                        raise RuntimeError("use_live_pipe")
         if os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 4096:
             os.replace(tmp_path, out_path)
             LOCAL_MEDIA_CACHE[cache_key] = (time.time(), out_path)
@@ -739,13 +749,79 @@ def _download_googlevideo_cached(
             )
             return out_path
     except Exception as exc:
-        log.warning("YouTube Range cache failed [%s]: %s", cache_key, str(exc)[:140])
+        if "use_live_pipe" not in str(exc):
+            log.warning("YouTube Range cache failed [%s]: %s", cache_key, str(exc)[:140])
         try:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
         except OSError:
             pass
     return None
+
+
+def _fetch_googlevideo_range(
+    media_url: str,
+    offset: int,
+    span: int,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[bytes, int | None, int]:
+    """Fetch one IPv4 Range chunk from googlevideo.com without 403."""
+    hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    if extra_headers:
+        hdr.update(extra_headers)
+    hdr["Range"] = f"bytes={offset}-{offset + span - 1}"
+    req = urllib.request.Request(media_url, headers=hdr)
+    with _IPV4_OPENER.open(req, timeout=10) as r:
+        total_len = None
+        cr = r.headers.get("Content-Range", "")
+        if "/" in cr:
+            try:
+                total_len = int(cr.rsplit("/", 1)[1])
+            except ValueError:
+                pass
+        data = r.read()
+        return data, total_len, int(getattr(r, "status", 200))
+
+
+async def _feed_googlevideo_to_stdin(
+    media_url: str,
+    extra_headers: dict[str, str] | None,
+    stdin: asyncio.StreamWriter,
+    label: str,
+) -> None:
+    """Stream arbitrary-length YouTube googlevideo audio into ffmpeg pipe:0 via IPv4 Range chunks."""
+    offset = 0
+    total_len: int | None = None
+    span = 512 * 1024
+    try:
+        while True:
+            cur_span = span
+            if total_len is not None:
+                rem = total_len - offset
+                if rem <= 0:
+                    break
+                cur_span = min(span, rem)
+            data, tlen, status = await asyncio.to_thread(
+                _fetch_googlevideo_range, media_url, offset, cur_span, extra_headers
+            )
+            if tlen is not None:
+                total_len = tlen
+            if not data:
+                break
+            stdin.write(data)
+            await stdin.drain()
+            offset += len(data)
+            if status == 200 or (total_len is not None and offset >= total_len):
+                break
+    except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
+        pass
+    except Exception as exc:
+        log.warning("YouTube live pipe stopped [%s] at %dB: %s", label, offset, str(exc)[:120])
+    finally:
+        try:
+            stdin.close()
+        except Exception:
+            pass
 
 
 class RawStreamResponse(web.StreamResponse):
@@ -762,15 +838,19 @@ async def _stream_ffmpeg_mp3(
 ) -> web.StreamResponse:
     input_src = media_url
     is_local_file = False
+    use_yt_pipe = False
     if "googlevideo.com" in media_url:
         local_p = await asyncio.to_thread(_download_googlevideo_cached, label, media_url, extra_headers)
         if local_p:
             input_src = local_p
             is_local_file = True
+        else:
+            input_src = "pipe:0"
+            use_yt_pipe = True
 
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
     hdr_lines: list[str] = []
-    if extra_headers and not is_local_file:
+    if extra_headers and not is_local_file and not use_yt_pipe:
         for k, v in extra_headers.items():
             kl = k.lower()
             if kl == "user-agent":
@@ -784,7 +864,7 @@ async def _stream_ffmpeg_mp3(
         "-loglevel",
         "error",
     ]
-    if not is_local_file:
+    if not is_local_file and not use_yt_pipe:
         ffmpeg_cmd += [
             "-probesize",
             "65536",
@@ -805,11 +885,15 @@ async def _stream_ffmpeg_mp3(
             "-reconnect_delay_max",
             "2",
         ]
-    if start_sec > 0:
+    if start_sec > 0 and not use_yt_pipe:
         ffmpeg_cmd += ["-ss", str(start_sec)]
     ffmpeg_cmd += [
         "-i",
         input_src,
+    ]
+    if start_sec > 0 and use_yt_pipe:
+        ffmpeg_cmd += ["-ss", str(start_sec)]
+    ffmpeg_cmd += [
         "-vn",
         "-af",
         STUDIO_EQ_FILTER,
@@ -827,12 +911,18 @@ async def _stream_ffmpeg_mp3(
         "mp3",
         "pipe:1",
     ]
-    log.info("Studio EQ MP3 stream [%s] ss=%ds", label, start_sec)
+    log.info("Studio EQ MP3 stream [%s] ss=%ds pipe=%s", label, start_sec, use_yt_pipe)
     proc = await asyncio.create_subprocess_exec(
         *ffmpeg_cmd,
+        stdin=asyncio.subprocess.PIPE if use_yt_pipe else None,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    feeder_task: asyncio.Task[None] | None = None
+    if use_yt_pipe and proc.stdin is not None:
+        feeder_task = asyncio.create_task(
+            _feed_googlevideo_to_stdin(media_url, extra_headers, proc.stdin, label)
+        )
     resp = RawStreamResponse(
         status=200,
         headers={
@@ -846,12 +936,12 @@ async def _stream_ffmpeg_mp3(
 
     total_sent = 0
     burst_bytes = 96 * 1024       # Fast 96KB burst (~6s audio) -> instant playback start!
-    pace_bps = 22 * 1024          # Steady 22KB/s pacing (~1.38x of 128kbps MP3) prevents ESP32 LAN RX overflow
+    pace_bps = 18 * 1024          # Steady 18KB/s pacing (~1.125x of 128kbps MP3) keeps 256KB buffer smooth
     pace_t0 = 0.0
     try:
         assert proc.stdout is not None
         while True:
-            chunk = await proc.stdout.read(2048)
+            chunk = await proc.stdout.read(8192)
             if not chunk:
                 break
             await resp.write(chunk)
@@ -868,6 +958,8 @@ async def _stream_ffmpeg_mp3(
     except (ConnectionError, ConnectionResetError, asyncio.CancelledError, web.HTTPException):
         log.info("Client stopped stream [%s] after %d bytes", label, total_sent)
     finally:
+        if feeder_task is not None and not feeder_task.done():
+            feeder_task.cancel()
         if proc.returncode is None:
             proc.terminate()
             try:
