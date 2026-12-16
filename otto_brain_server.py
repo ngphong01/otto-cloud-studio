@@ -1469,15 +1469,20 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         opus_frames = await synthesize_speech_opus(http_session, cfg_now, greet, "vi")
         if abort_event.is_set() or ws.closed:
             return
-        await send_json({"type": "tts", "state": "start"})
-        await send_json({"type": "tts", "state": "sentence_start", "text": greet})
-        for idx, frame in enumerate(opus_frames):
-            if abort_event.is_set() or ws.closed:
-                break
-            await ws.send_bytes(frame)
-            if idx >= 3:
-                await asyncio.sleep(0.052)
-        await send_json({"type": "tts", "state": "stop"})
+        sent_tts_start = False
+        try:
+            await send_json({"type": "tts", "state": "start"})
+            sent_tts_start = True
+            await send_json({"type": "tts", "state": "sentence_start", "text": greet})
+            for idx, frame in enumerate(opus_frames):
+                if abort_event.is_set() or ws.closed:
+                    break
+                await ws.send_bytes(frame)
+                if idx >= 3:
+                    await asyncio.sleep(0.052)
+        finally:
+            if sent_tts_start and not ws.closed:
+                await send_json({"type": "tts", "state": "stop"})
         await asyncio.sleep(0.35)
         if not ws.closed and not abort_event.is_set():
             pcm_chunks = []
@@ -1789,6 +1794,14 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                     if active_reply_task and not active_reply_task.done():
                         active_reply_task.cancel()
                     await send_json({"type": "tts", "state": "stop"})
+                    pcm_chunks = []
+                    speech_detected = False
+                    speech_frames = 0
+                    silence_frames = 0
+                    idle_frames = 0
+                    listening = True
+                    _set_mic_state("listening", session_id)
+                    await send_json({"type": "llm", "emotion": "happy", "text": "Đang nghe..."})
             elif msg.type == web.WSMsgType.BINARY:
                 if not listening:
                     continue
