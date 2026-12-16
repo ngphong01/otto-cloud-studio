@@ -543,12 +543,13 @@ async def handle_health(_request: web.Request) -> web.Response:
         {
             "ok": True,
             "service": "otto-music-cloud",
-            "version": "2.2",
+            "version": "3.0",
             "engines": ["jiosaavn", "zingmp3", "audius", "youtube"],
             "port": PORT,
             "ffmpeg": FFMPEG_BIN,
             "cached_songs": len(SEARCH_CACHE),
-        }
+        },
+        headers=_cors_headers(),
     )
 
 
@@ -897,6 +898,10 @@ REMOTE_KEY = os.environ.get("OTTO_REMOTE_KEY", "phong-otto").strip() or "phong-o
 REMOTE_ROBOTS: dict[str, dict[str, Any]] = {}
 REMOTE_PENDING: dict[str, asyncio.Future] = {}
 REMOTE_CMD_SEQ = 0
+REMOTE_BRAINS: dict[str, dict[str, Any]] = {}
+BRAIN_PENDING: dict[str, asyncio.Future] = {}
+BRAIN_CMD_SEQ = 0
+PC_MUSIC_PINGS: dict[str, float] = {}
 
 
 def _check_remote_key(request: web.Request) -> str | None:
@@ -977,15 +982,169 @@ async def handle_remote_status(request: web.Request) -> web.Response:
     now = time.time()
     ws = entry.get("ws") if entry else None
     online = bool(ws is not None and not ws.closed and (now - entry.get("last_seen", 0)) < 65)
+
+    bentry = REMOTE_BRAINS.get(key)
+    bws = bentry.get("ws") if bentry else None
+    brain_online = bool(bws is not None and not bws.closed and (now - bentry.get("last_seen", 0)) < 90)
+    brain_voice = str(bentry.get("current", "")) if bentry else ""
+
+    last_pc_ping = PC_MUSIC_PINGS.get(key, 0.0)
+    pc_music_online = bool(last_pc_ping > 0 and (now - last_pc_ping) < 180.0)
+
     return web.json_response(
         {
             "ok": True,
             "online": online,
             "last_seen_sec": round(now - entry["last_seen"], 1) if entry else None,
+            "brain_online": brain_online,
+            "brain_voice": brain_voice,
+            "pc_music_online": pc_music_online,
             "status": entry.get("status", {}) if entry else {},
         },
         headers=_cors_headers(),
     )
+
+
+async def handle_remote_pc_ping(request: web.Request) -> web.Response:
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    now = time.time()
+    PC_MUSIC_PINGS[key] = now
+    return web.json_response({"ok": True, "ts": int(now)}, headers=_cors_headers())
+
+
+async def handle_remote_brain_ws(request: web.Request) -> web.WebSocketResponse:
+    key = _check_remote_key(request)
+    if not key:
+        return web.Response(status=403, text="invalid remote key")
+
+    ws = web.WebSocketResponse(heartbeat=25.0, max_msg_size=65536)
+    await ws.prepare(request)
+
+    prev = REMOTE_BRAINS.get(key)
+    if prev and prev.get("ws") and not prev["ws"].closed:
+        try:
+            await prev["ws"].close()
+        except Exception:
+            pass
+
+    now = time.time()
+    entry: dict[str, Any] = {
+        "ws": ws,
+        "current": prev.get("current", "turbo") if prev else "turbo",
+        "presets": prev.get("presets", []) if prev else [],
+        "connected_at": now,
+        "last_seen": now,
+        "peer": request.remote or "",
+    }
+    REMOTE_BRAINS[key] = entry
+    log.info("Remote Super-Brain CONNECTED (key=%s peer=%s)", key, entry["peer"])
+
+    try:
+        async for msg in ws:
+            entry["last_seen"] = time.time()
+            if msg.type == web.WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                except Exception:
+                    continue
+                mtype = data.get("type")
+                if mtype == "brain_status":
+                    if isinstance(data.get("current"), str):
+                        entry["current"] = data["current"]
+                    if isinstance(data.get("presets"), list):
+                        entry["presets"] = data["presets"]
+                elif mtype == "ack":
+                    cid = str(data.get("id", ""))
+                    fut = BRAIN_PENDING.pop(cid, None)
+                    if fut and not fut.done():
+                        fut.set_result(data)
+            elif msg.type == web.WSMsgType.ERROR:
+                log.warning("Remote Brain WS error: %s", ws.exception())
+    finally:
+        if REMOTE_BRAINS.get(key) is entry:
+            entry["ws"] = None
+        log.info("Remote Super-Brain DISCONNECTED (key=%s)", key)
+
+    return ws
+
+
+async def handle_remote_brain_voices(request: web.Request) -> web.Response:
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    now = time.time()
+    entry = REMOTE_BRAINS.get(key)
+    ws = entry.get("ws") if entry else None
+    online = bool(ws is not None and not ws.closed and (now - entry.get("last_seen", 0)) < 90)
+    return web.json_response(
+        {
+            "ok": True,
+            "online": online,
+            "current": entry.get("current", "") if entry else "",
+            "presets": entry.get("presets", []) if entry else [],
+        },
+        headers=_cors_headers(),
+    )
+
+
+async def handle_remote_brain_voice(request: web.Request) -> web.Response:
+    global BRAIN_CMD_SEQ
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+
+    entry = REMOTE_BRAINS.get(key)
+    ws = entry.get("ws") if entry else None
+    if ws is None or ws.closed:
+        return web.json_response(
+            {"ok": False, "online": False, "error": "brain_offline"},
+            status=503,
+            headers=_cors_headers(),
+        )
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
+
+    preset = str(payload.get("preset", "")).lower().strip()
+    preview = bool(payload.get("preview", True))
+    if not preset:
+        return web.json_response({"ok": False, "error": "missing_preset"}, status=400, headers=_cors_headers())
+
+    BRAIN_CMD_SEQ += 1
+    cid = f"b{BRAIN_CMD_SEQ}"
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+    BRAIN_PENDING[cid] = fut
+
+    try:
+        await ws.send_str(
+            json.dumps(
+                {"type": "cmd", "id": cid, "action": "set_voice", "preset": preset, "preview": preview},
+                ensure_ascii=False,
+            )
+        )
+        ack = await asyncio.wait_for(fut, timeout=6.0)
+        if ack.get("ok") and isinstance(ack.get("current"), str):
+            entry["current"] = ack["current"]
+        return web.json_response(
+            {
+                "ok": bool(ack.get("ok", False)),
+                "current": ack.get("current", ""),
+                "label": ack.get("label", ""),
+                "error": ack.get("error", ""),
+            },
+            headers=_cors_headers(),
+        )
+    except asyncio.TimeoutError:
+        BRAIN_PENDING.pop(cid, None)
+        return web.json_response({"ok": False, "error": "brain_timeout"}, status=504, headers=_cors_headers())
+    except Exception as exc:
+        BRAIN_PENDING.pop(cid, None)
+        return web.json_response({"ok": False, "error": str(exc)}, status=502, headers=_cors_headers())
 
 
 async def handle_remote_cmd(request: web.Request) -> web.Response:
@@ -1034,51 +1193,295 @@ async def handle_remote_cmd(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(exc)}, status=502, headers=_cors_headers())
 
 
-REMOTE_WEB_HTML = """<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><title>Otto Cloud Remote 4G</title>
-<style>body{margin:0;background:#070b14;color:#eef6ff;font-family:system-ui,sans-serif;padding:14px;max-width:460px;margin:auto}
-.hd{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.st{padding:4px 10px;border-radius:99px;font-size:12px;font-weight:700;background:#1e293b}
-.on{background:#065f46;color:#6ee7b7}.off{background:#7f1d1d;color:#fca5a5}.card{background:#0f172a;border:1px solid #1e3a5f;border-radius:14px;padding:12px;margin-bottom:12px}
-h3{margin:0 0 8px;font-size:13px;color:#38bdf8;text-transform:uppercase}.g3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.g2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-button{background:#172540;color:#eef6ff;border:1px solid #28456d;border-radius:10px;padding:11px 6px;font-weight:700;cursor:pointer}
-button:active{transform:scale(.96)}.p{background:#0284c7;border-color:#38bdf8}.d{background:#dc2626;border-color:#f87171}.ok{background:#059669;border-color:#34d399}
-input{width:100%;box-sizing:border-box;background:#070b14;color:#fff;border:1px solid #334155;border-radius:10px;padding:10px;margin-bottom:8px}
-#log{font-size:12px;color:#94a3b8;text-align:center;min-height:18px}</style></head><body>
-<div class="hd"><div><b>OTTO REMOTE 4G</b><div style="font-size:11px;color:#94a3b8">AI crack boi Phong</div></div><span id="st" class="st off">OFFLINE</span></div>
-<div id="log">Dang kiem tra ket noi Otto...</div>
-<div class="card"><h3>Di Chuyen &amp; Noi</h3><div class="g3">
-<div></div><button onclick="cmd('/api/action',{action:'walk',steps:3,speed:800,direction:1,amount:24})">TIEN</button><div></div>
-<button onclick="cmd('/api/action',{action:'turn',steps:3,speed:820,direction:1,amount:24})">TRAI</button>
-<button class="d" onclick="cmd('/api/action',{action:'stop'})">STOP</button>
-<button onclick="cmd('/api/action',{action:'turn',steps:3,speed:820,direction:-1,amount:24})">PHAI</button>
-<button class="ok" onclick="cmd('/api/chat',{})">GOI MIC</button>
-<button onclick="cmd('/api/action',{action:'walk',steps:3,speed:800,direction:-1,amount:24})">LUI</button>
-<button class="p" onclick="cmd('/api/action',{action:'home'})">HOME</button></div></div>
-<div class="card"><h3>22 Mat EMO (Bam La Dien)</h3><div class="g3">
-<button class="d" onclick="cmd('/api/emotion',{emotion:'furious'})">Noi Dien</button>
-<button onclick="cmd('/api/emotion',{emotion:'sulk'})">Doi Hon</button>
-<button class="d" onclick="cmd('/api/emotion',{emotion:'dead'})">Xiu X_X</button>
-<button class="ok" onclick="cmd('/api/emotion',{emotion:'smug'})">Cuoi Deu</button>
-<button onclick="cmd('/api/emotion',{emotion:'scared'})">Hoang So</button>
-<button class="p" onclick="cmd('/api/emotion',{emotion:'pleading'})">Mat Cun</button>
-<button class="p" onclick="cmd('/api/emotion',{emotion:'loving'})">Tha Tim</button>
-<button class="p" onclick="cmd('/api/emotion',{emotion:'laughing'})">Cuoi Lan</button>
-<button onclick="cmd('/api/emotion',{emotion:'cool'})">Ngau Loi</button></div></div>
-<div class="card"><h3>Nhay &amp; Phat Nhac Tu Xa</h3>
-<input id="song" placeholder="Nhap ten bai hat (VD: Shape of You, Lac Troi, lofi)">
-<div class="g2"><button class="p" onclick="cmd('/api/music',{action:'play',song:document.getElementById('song').value||'Shape of You'})">Phat Nhac</button>
-<button class="d" onclick="cmd('/api/music',{action:'stop'})">Tat Nhac</button>
-<button onclick="cmd('/api/action',{action:'hiphop',steps:3,speed:640,amount:22})">Hip-Hop</button>
-<button onclick="cmd('/api/action',{action:'party',steps:3,speed:520,amount:22})">Party Rave</button>
-<button onclick="cmd('/api/soul',{volume:35})">Loa Nho (35%)</button>
-<button onclick="cmd('/api/soul',{volume:75})">Loa To (75%)</button></div></div>
-<script>const KEY=new URLSearchParams(location.search).get('key')||'phong-otto';
-async function sync(){try{const r=await fetch('/remote/status?key='+encodeURIComponent(KEY));const d=await r.json();const el=document.getElementById('st');
-if(d.online){el.textContent='ONLINE | Pin '+(d.status?.battery??'--')+'%';el.className='st on';document.getElementById('log').textContent='IP nha: '+(d.status?.ip||'-')+' | Mat: '+(d.status?.emotion||'-')+' | Vol: '+(d.status?.volume??'-')+'%';}
-else{el.textContent='OFFLINE';el.className='st off';}}catch(e){}}
-async function cmd(path,body){document.getElementById('log').textContent='Dang gui lenh tu xa...';
-try{const r=await fetch('/remote/cmd?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path,body})});
-const d=await r.json();document.getElementById('log').textContent=d.ok?('Da gui OK: '+path):('Loi: '+(d.error||'offline'));sync();}catch(e){document.getElementById('log').textContent='Loi mang';}}
-sync();setInterval(sync,4000);</script></body></html>"""
+REMOTE_WEB_HTML = """<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><title>Otto Cloud Remote 4G v3</title>
+<style>
+:root{--bg:#060913;--card:rgba(15,23,42,.88);--bd:rgba(148,163,184,.18);--cy:#00f0ff;--bl:#38bdf8;--gn:#10b981;--rd:#f43f5e;--yl:#fbbf24;--tx:#f1f5f9;--mt:#94a3b8}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:radial-gradient(ellipse 90% 35% at 50% -5%,rgba(0,240,255,.15),transparent 60%),var(--bg);color:var(--tx);font-family:'Segoe UI',system-ui,sans-serif;padding:13px;max-width:520px;margin:auto}
+.hd{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;padding:11px 13px;background:var(--card);border:1px solid var(--bd);border-radius:16px}
+.hd b{font-size:1rem;letter-spacing:.03em;color:var(--cy)}
+.st{padding:4px 10px;border-radius:99px;font-size:11px;font-weight:800;background:#1e293b}
+.on{background:rgba(16,185,129,.22);color:#6ee7b7;border:1px solid rgba(52,211,153,.45)}
+.off{background:rgba(244,63,94,.22);color:#fda4af;border:1px solid rgba(251,113,133,.45)}
+.pills{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.pill{font-size:11px;font-weight:700;padding:4px 9px;border-radius:99px;background:rgba(255,255,255,.05);border:1px solid var(--bd);color:var(--mt)}
+.pill.ok{background:rgba(16,185,129,.16);border-color:rgba(52,211,153,.4);color:#6ee7b7}
+.pill.bad{background:rgba(244,63,94,.16);border-color:rgba(251,113,133,.4);color:#fda4af}
+.lowbat{display:none;background:rgba(244,63,94,.22);border:1px solid rgba(244,63,94,.6);color:#fecdd3;border-radius:13px;padding:9px 12px;margin-bottom:10px;font-size:12px;font-weight:700}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:12px;margin-bottom:11px;box-shadow:0 8px 24px rgba(0,0,0,.32)}
+.chd{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px}
+h3{font-size:12px;color:var(--bl);text-transform:uppercase;letter-spacing:.04em}
+.bdg{font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;background:rgba(0,240,255,.12);color:var(--cy);border:1px solid rgba(0,240,255,.28)}
+.g3{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}.g2{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.chips button{padding:6px 10px;font-size:12px;border-radius:99px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+button{background:rgba(30,41,59,.85);color:var(--tx);border:1px solid var(--bd);border-radius:11px;padding:10px 7px;font-weight:700;font-size:12px;cursor:pointer}
+button:active{transform:scale(.95)}
+button.p{background:linear-gradient(135deg,#0284c7,#06b6d4);border:none;color:#02161f;font-weight:800}
+button.d{background:rgba(244,63,94,.22);border-color:rgba(244,63,94,.5);color:#fecdd3}
+button.ok{background:rgba(16,185,129,.2);border-color:rgba(52,211,153,.45);color:#a7f3d0}
+button.w{background:rgba(245,158,11,.18);border-color:rgba(251,191,36,.45);color:#fde68a}
+button.act{border-color:var(--cy);background:rgba(0,240,255,.2);color:var(--cy)}
+input[type=text],input[type=time],select{width:100%;background:#040710;color:#fff;border:1px solid #334155;border-radius:11px;padding:10px;font-size:13px;outline:none}
+input[type=time]{font-size:18px;font-weight:800;color:var(--yl);text-align:center;max-width:140px}
+input[type=range]{width:100%;accent-color:var(--cy);margin:4px 0}
+.np{background:rgba(0,240,255,.06);border:1px solid rgba(0,240,255,.24);border-radius:13px;padding:10px;margin-bottom:9px}
+.np-t{font-size:14px;font-weight:800;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.np-a{font-size:11px;color:var(--bl);margin-top:2px}
+.times{display:flex;justify-content:space-between;font-size:11px;color:var(--mt);margin-bottom:7px}
+.wx{display:flex;justify-content:space-between;align-items:center;background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.28);border-radius:12px;padding:10px 12px;margin-bottom:8px}
+.wx-t{font-size:28px;font-weight:900;color:var(--yl)}
+.sw{position:relative;display:inline-block;width:44px;height:24px;flex-shrink:0}
+.sw input{opacity:0;width:0;height:0}.sl{position:absolute;inset:0;background:#1e293b;border-radius:24px;cursor:pointer}
+.sl:before{content:"";position:absolute;height:18px;width:18px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.2s}
+.sw input:checked+.sl{background:#06b6d4}.sw input:checked+.sl:before{transform:translateX(20px)}
+#log{font-size:12px;color:var(--mt);text-align:center;min-height:18px;margin-bottom:10px}
+</style></head><body>
+<div class="hd">
+  <div><b>OTTO REMOTE 4G v3</b><div style="font-size:11px;color:var(--mt)">Cloud 24/7 &bull; YouTube &bull; 5 Chuông &bull; 6 Giọng AI</div></div>
+  <span id="st" class="st off">OFFLINE</span>
+</div>
+<div class="pills">
+  <span class="pill" id="pill-pc">PC Nhạc :5005: --</span>
+  <span class="pill" id="pill-br">Siêu Não :8000: --</span>
+  <span class="pill" id="pill-vol">Loa: --%</span>
+</div>
+<div class="lowbat" id="lowbat">⚠️ Pin Otto yếu (&lt;15%) — hãy cắm sạc ngay!</div>
+<div id="log">Đang kết nối Otto Cloud 4G...</div>
+
+<div class="card">
+  <div class="chd"><h3>Đang phát &amp; Nhạc YouTube</h3><span class="bdg" id="np-st">Đang dừng</span></div>
+  <div class="np">
+    <div class="np-t" id="np-t">Chưa phát bài nào</div>
+    <div class="np-a" id="np-a">Dán link youtube.com / youtu.be hoặc nhập tên bài hát</div>
+    <input id="np-sk" type="range" min="0" max="100" value="0" oninput="v('np-pos',fmtSec(this.value))" onchange="doSeek(this.value)">
+    <div class="times"><span id="np-pos">00:00</span><span id="np-dur">00:00</span></div>
+    <div class="g3">
+      <button onclick="seekRel(-15)">⏪ -15s</button>
+      <button class="p" id="np-pb" onclick="togglePause()">Tạm dừng</button>
+      <button onclick="seekRel(15)">+15s ⏩</button>
+    </div>
+  </div>
+  <input id="song" type="text" placeholder="Nhập tên bài hát HOẶC dán link YouTube (youtube.com / youtu.be)..." style="margin-bottom:8px">
+  <div class="g2" style="margin-bottom:6px">
+    <button class="p" onclick="playMusic()">Phát nhạc</button>
+    <button class="d" onclick="cmd('/api/music',{action:'stop'})">Tắt nhạc</button>
+  </div>
+  <div class="chips">
+    <button onclick="quickSong('Lạc Trôi')">Lạc Trôi</button>
+    <button onclick="quickSong('See Tình')">See Tình</button>
+    <button onclick="quickSong('Shape of You')">Shape of You</button>
+    <button class="ok" onclick="quickSong('lofi')">Lo-Fi</button>
+    <button onclick="cmd('/api/soul',{volume:35})">Loa 35%</button>
+    <button onclick="cmd('/api/soul',{volume:75})">Loa 75%</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="chd"><h3>Di chuyển &amp; Gọi Mic</h3><span class="bdg">4G Relay</span></div>
+  <div class="g3">
+    <button onclick="cmd('/api/action',{action:'hiphop',steps:3,speed:640,amount:22})">Hip-Hop</button>
+    <button class="p" onclick="cmd('/api/action',{action:'walk',steps:3,speed:800,direction:1,amount:24})">TIẾN</button>
+    <button class="ok" onclick="cmd('/api/chat',{})">GỌI MIC</button>
+    <button onclick="cmd('/api/action',{action:'turn',steps:3,speed:820,direction:1,amount:24})">TRÁI</button>
+    <button class="d" onclick="cmd('/api/action',{action:'stop'})">DỪNG</button>
+    <button onclick="cmd('/api/action',{action:'turn',steps:3,speed:820,direction:-1,amount:24})">PHẢI</button>
+    <button onclick="cmd('/api/action',{action:'party',steps:3,speed:520,amount:22})">Party</button>
+    <button onclick="cmd('/api/action',{action:'walk',steps:3,speed:800,direction:-1,amount:24})">LÙI</button>
+    <button class="p" onclick="cmd('/api/action',{action:'home'})">HOME</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="chd"><h3>Mặt EMO biểu cảm</h3><span class="bdg" id="p-emo">--</span></div>
+  <div class="g3">
+    <button class="d" onclick="cmd('/api/emotion',{emotion:'furious'})">Nổi điên</button>
+    <button class="p" onclick="cmd('/api/emotion',{emotion:'sulk'})">Dỗi hờn</button>
+    <button class="d" onclick="cmd('/api/emotion',{emotion:'dead'})">Xỉu X_X</button>
+    <button class="ok" onclick="cmd('/api/emotion',{emotion:'smug'})">Cười đểu</button>
+    <button class="w" onclick="cmd('/api/emotion',{emotion:'scared'})">Hoảng sợ</button>
+    <button class="p" onclick="cmd('/api/emotion',{emotion:'pleading'})">Mắt cún</button>
+    <button class="p" onclick="cmd('/api/emotion',{emotion:'loving'})">Thả tim</button>
+    <button class="p" onclick="cmd('/api/emotion',{emotion:'laughing'})">Cười lăn</button>
+    <button class="p" onclick="cmd('/api/emotion',{emotion:'cool'})">Ngầu lòi</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="chd"><h3>Báo thức giờ VN (5 Kiểu Chuông)</h3><span class="bdg" id="alm-st">Đang tắt</span></div>
+  <div class="row">
+    <input id="alm-time" type="time" value="07:00">
+    <span style="flex:1;font-size:12px">Bật báo thức Otto</span>
+    <label class="sw"><input id="alm-en" type="checkbox" onchange="saveAlarm(false)"><span class="sl"></span></label>
+  </div>
+  <div class="chips">
+    <button id="at-radar" class="act" onclick="pickAlarm('radar')">Radar</button>
+    <button id="at-morning" onclick="pickAlarm('morning')">Bình minh</button>
+    <button id="at-bell" onclick="pickAlarm('bell')">Cổ điển</button>
+    <button id="at-cyber" onclick="pickAlarm('cyber')">Cyber</button>
+    <button id="at-siren" onclick="pickAlarm('siren')">Siren</button>
+  </div>
+  <div class="g3">
+    <button class="p" onclick="saveAlarm(true)">Lưu giờ</button>
+    <button class="w" onclick="alarmAct('test')">Thử kêu to</button>
+    <button class="d" onclick="alarmAct('stop')">Tắt chuông</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="chd"><h3>Thời tiết 16 Thành Phố VN</h3><span class="bdg" id="wx-clock">--:-- VN</span></div>
+  <div class="wx">
+    <div>
+      <div style="font-weight:800;font-size:14px" id="wx-city-lbl">Hà Nội</div>
+      <div style="font-size:12px;color:#bae6fd" id="wx-desc">Đang tải...</div>
+      <div style="font-size:11px;color:var(--mt)" id="wx-meta">Ẩm --% &bull; Gió -- km/h &bull; Mưa --%</div>
+    </div>
+    <div class="wx-t" id="wx-temp">--°C</div>
+  </div>
+  <div class="row" style="margin-bottom:0">
+    <select id="wx-city" onchange="loadWeather(this.value)">
+      <option value="hanoi">Hà Nội</option><option value="hcm">TP. Hồ Chí Minh</option>
+      <option value="danang">Đà Nẵng</option><option value="haiphong">Hải Phòng</option>
+      <option value="cantho">Cần Thơ</option><option value="nhatrang">Nha Trang</option>
+      <option value="dalat">Đà Lạt</option><option value="hue">Huế</option>
+      <option value="bacninh">Bắc Ninh</option><option value="halong">Hạ Long</option>
+      <option value="vungtau">Vũng Tàu</option><option value="vinh">TP. Vinh</option>
+      <option value="thanhhoa">Thanh Hóa</option><option value="thainguyen">Thái Nguyên</option>
+      <option value="namdinh">Nam Định</option><option value="phuquoc">Phú Quốc</option>
+    </select>
+    <button class="p" style="white-space:nowrap;padding:10px 12px" onclick="syncCityToOtto()">Đồng bộ Otto</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="chd"><h3>6 Giọng nói AI qua 4G</h3><span class="bdg" id="vc-st">Đang kiểm tra</span></div>
+  <div class="g2">
+    <button id="vc-turbo" onclick="setVoice4g('turbo')">Nữ Siêu tốc (1.3s)</button>
+    <button id="vc-nam" onclick="setVoice4g('nam')">Nam Trầm (1.4s)</button>
+    <button id="vc-cute" onclick="setVoice4g('cute')">Robot Cute (1.3s)</button>
+    <button id="vc-puck" onclick="setVoice4g('puck')">Gemini Puck (Nam)</button>
+    <button id="vc-charon" onclick="setVoice4g('charon')">Gemini Charon (Trầm)</button>
+    <button id="vc-aoede" onclick="setVoice4g('aoede')">Gemini Aoede (Nữ)</button>
+  </div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const v=(id,x)=>{const el=$(id);if(el)el.textContent=x;};
+const KEY=new URLSearchParams(location.search).get('key')||'phong-otto';
+const TONES=['radar','morning','bell','cyber','siren'];
+const VOICES=['turbo','nam','cute','puck','charon','aoede'];
+let curTone='radar';
+function fmtSec(s){s=Math.max(0,Math.floor(s||0));return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}
+function markTone(t){curTone=TONES.includes(t)?t:'radar';TONES.forEach(k=>{const el=$('at-'+k);if(el)el.classList.toggle('act',k===curTone);});}
+function markVoice(p){VOICES.forEach(k=>{const el=$('vc-'+k);if(el)el.classList.toggle('act',k===p);});}
+async function sync(){
+  try{
+    const r=await fetch('/remote/status?key='+encodeURIComponent(KEY));
+    const d=await r.json();
+    const el=$('st');
+    const pcP=$('pill-pc'),brP=$('pill-br');
+    pcP.textContent='PC Nhạc :5005: '+(d.pc_music_online?'ONLINE':'OFF');
+    pcP.className='pill '+(d.pc_music_online?'ok':'bad');
+    brP.textContent='Siêu Não :8000: '+(d.brain_online?'ONLINE':'OFF');
+    brP.className='pill '+(d.brain_online?'ok':'bad');
+    v('vc-st',d.brain_online?('ONLINE'+(d.brain_voice?' • '+d.brain_voice:'')):'PC Brain OFF');
+    if(d.brain_voice)markVoice(d.brain_voice);
+    if(d.online&&d.status){
+      const s=d.status;
+      const bat=s.battery??'--';
+      el.textContent='ONLINE | Pin '+bat+'%'+(s.charging?'+':'');
+      el.className='st on';
+      const low=(typeof s.battery==='number'&&s.battery<15&&!s.charging);
+      $('lowbat').style.display=low?'block':'none';
+      if(low)$('lowbat').textContent='⚠️ Pin Otto yếu còn '+s.battery+'% — hãy cắm sạc ngay!';
+      v('pill-vol','Loa: '+(s.volume??'--')+'%');
+      v('p-emo',s.emotion||'--');
+      v('log','IP nhà: '+(s.ip||'-')+' | Wi-Fi: '+(s.rssi??'-')+' dBm'+(s.dancing?' | Đang nhảy':''));
+      if(s.music){
+        const m=s.music;
+        v('np-t',m.playing?(m.title||'Đang phát nhạc...'):'Chưa phát bài nào');
+        v('np-a',m.playing?((m.artist||'Otto Studio EQ')+(m.seekable?' • Tua nhanh OK':' • Trực tiếp')):'Dán link youtube.com / youtu.be hoặc nhập tên bài');
+        v('np-st',m.playing?(m.paused?'Tạm dừng':'Đang phát'):'Đang dừng');
+        v('np-pb',(m.playing&&m.paused)?'Phát tiếp':'Tạm dừng');
+        const posS=Math.floor((m.position_ms||0)/1000),durS=Math.floor((m.duration_ms||0)/1000);
+        if(document.activeElement!==$('np-sk')){$('np-sk').max=Math.max(durS,posS,1);$('np-sk').value=Math.min(posS,+$('np-sk').max);v('np-pos',fmtSec(posS));}
+        v('np-dur',durS>0?fmtSec(durS):'LIVE');
+      }
+      if(s.alarm){
+        const hh=String(s.alarm.hour??7).padStart(2,'0'),mm=String(s.alarm.minute??0).padStart(2,'0');
+        if(document.activeElement!==$('alm-en'))$('alm-en').checked=!!s.alarm.enabled;
+        if(document.activeElement!==$('alm-time'))$('alm-time').value=hh+':'+mm;
+        if(s.alarm.tone)markTone(s.alarm.tone);
+        v('alm-st',s.alarm.ringing?'ĐANG KÊU!':(s.alarm.enabled?('Bật '+hh+':'+mm):'Đang tắt'));
+      }
+      if(s.soul&&s.soul.weather_city&&document.activeElement!==$('wx-city'))$('wx-city').value=s.soul.weather_city;
+    }else{
+      el.textContent='OFFLINE';el.className='st off';
+      $('lowbat').style.display='none';
+    }
+  }catch(e){}
+}
+async function cmd(path,body){
+  v('log','Đang gửi lệnh 4G...');
+  try{
+    const r=await fetch('/remote/cmd?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path,body})});
+    const d=await r.json();
+    v('log',d.ok?('Đã gửi OK: '+path):('Lỗi: '+(d.error||'offline')));
+    setTimeout(sync,450);
+    return d;
+  }catch(e){v('log','Lỗi mạng');return {ok:false};}
+}
+function playMusic(){const q=$('song').value.trim();if(!q){v('log','Vui lòng nhập tên bài hát hoặc dán link YouTube!');return;}cmd('/api/music',{action:'play',song:q});}
+function quickSong(q){$('song').value=q;playMusic();}
+function doSeek(s){cmd('/api/music',{action:'seek',sec:parseInt(s,10)||0});}
+function seekRel(d){cmd('/api/music',{action:'seek_rel',delta:d});}
+function togglePause(){cmd('/api/music',{action:'toggle_pause'});}
+function pickAlarm(t){markTone(t);cmd('/api/alarm',{action:'preview',tone:t});}
+function saveAlarm(forceOn){
+  const p=($('alm-time').value||'07:00').split(':');
+  const h=parseInt(p[0]||'7',10),m=parseInt(p[1]||'0',10);
+  if(forceOn)$('alm-en').checked=true;
+  cmd('/api/alarm',{action:'set',enabled:$('alm-en').checked,hour:h,minute:m,tone:curTone});
+}
+function alarmAct(a){cmd('/api/alarm',{action:a,tone:curTone});}
+async function loadWeather(c){
+  const city=c||$('wx-city').value||'hanoi';
+  try{
+    const r=await fetch('/weather?city='+encodeURIComponent(city));
+    const w=await r.json();
+    if(!w.ok)return;
+    v('wx-clock',w.vn_time+' • '+w.vn_date);
+    v('wx-city-lbl',w.city);
+    v('wx-temp',Math.round(w.temp)+'°C');
+    v('wx-desc',w.desc);
+    v('wx-meta','Ẩm '+w.humidity+'% • Gió '+w.wind_kmh+'km/h • '+w.lo+'°/'+w.hi+'° • Mưa '+w.rain_prob+'%');
+  }catch(e){}
+}
+async function syncCityToOtto(){
+  const city=$('wx-city').value||'hanoi';
+  await loadWeather(city);
+  await cmd('/api/soul',{weather_city:city,display_mode:1});
+}
+async function loadVoices4g(){
+  try{
+    const r=await fetch('/remote/brain/voices?key='+encodeURIComponent(KEY));
+    const d=await r.json();
+    if(d.ok&&d.current)markVoice(d.current);
+  }catch(e){}
+}
+async function setVoice4g(preset){
+  v('log','Đang đổi giọng AI qua 4G...');
+  try{
+    const r=await fetch('/remote/brain/voice?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset,preview:true})});
+    const d=await r.json();
+    if(d.ok){markVoice(d.current||preset);v('log','Đã đổi giọng 4G: '+(d.label||preset));}
+    else v('log','Lỗi đổi giọng 4G: '+(d.error||'brain_offline'));
+  }catch(e){v('log','Lỗi mạng 4G');}
+}
+sync();loadWeather('hanoi');loadVoices4g();setInterval(sync,4000);
+</script></body></html>"""
 
 
 async def handle_remote_ui(_request: web.Request) -> web.Response:
@@ -1266,7 +1669,42 @@ async def handle_weather(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(exc)}, status=502, headers=_cors_headers())
 
 
-async def _prewarm_popular_songs(_app: web.Application) -> None:
+PREWARM_TASK_KEY = web.AppKey("prewarm_task", asyncio.Task)
+CLOUD_KEEPALIVE_TASK_KEY = web.AppKey("cloud_keepalive_task", asyncio.Task)
+
+
+def _http_ping_sync(url: str, method: str = "GET", timeout: float = 6.0) -> None:
+    try:
+        data = b"{}" if method == "POST" else None
+        hdrs = {"User-Agent": "OttoPC-KeepAlive/3.0"}
+        if data is not None:
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            r.read(256)
+    except Exception:
+        pass
+
+
+async def _pc_cloud_keepalive_loop() -> None:
+    """When running on home PC (not Render), keep Render warm (600s) and report PC Music online (120s)."""
+    cloud_url = os.environ.get("OTTO_CLOUD_URL", "https://otto-youtube-cloud.onrender.com").rstrip("/")
+    health_url = f"{cloud_url}/health"
+    ping_url = f"{cloud_url}/remote/pc_ping?key={urllib.parse.quote(REMOTE_KEY)}"
+    try:
+        await asyncio.sleep(5.0)
+        tick = 0
+        while True:
+            await asyncio.to_thread(_http_ping_sync, ping_url, "POST", 6.0)
+            if tick % 5 == 0:
+                await asyncio.to_thread(_http_ping_sync, health_url, "GET", 6.0)
+            tick += 1
+            await asyncio.sleep(120.0)
+    except asyncio.CancelledError:
+        raise
+
+
+async def _prewarm_popular_songs(app: web.Application) -> None:
     """Pre-warm top quick-play songs + Hanoi weather on startup for 0ms instant playback!"""
     async def _job():
         await asyncio.sleep(2.0)
@@ -1276,20 +1714,51 @@ async def _prewarm_popular_songs(_app: web.Application) -> None:
                 if p:
                     SEARCH_CACHE[q.lower()] = (time.time(), p)
                     log.info("Pre-cached song: '%s' -> [%s] %s", q, p["source"], p["title"])
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 pass
         try:
             WEATHER_CACHE["hanoi"] = (time.time(), await asyncio.to_thread(_fetch_vn_weather_sync, "hanoi"))
+        except asyncio.CancelledError:
+            raise
         except Exception:
             pass
-    asyncio.create_task(_job())
+    app[PREWARM_TASK_KEY] = asyncio.create_task(_job())
+    if not os.environ.get("RENDER"):
+        app[CLOUD_KEEPALIVE_TASK_KEY] = asyncio.create_task(_pc_cloud_keepalive_loop())
+
+
+async def _on_shutdown(_app: web.Application) -> None:
+    for store in (REMOTE_ROBOTS, REMOTE_BRAINS):
+        for entry in list(store.values()):
+            ws = entry.get("ws")
+            if ws is not None and not ws.closed:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+
+
+async def _on_cleanup(app: web.Application) -> None:
+    for key in (PREWARM_TASK_KEY, CLOUD_KEEPALIVE_TASK_KEY):
+        t = app.get(key)
+        if t:
+            t.cancel()
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
 
 
 def create_app() -> web.Application:
     app = web.Application()
     app.on_startup.append(_prewarm_popular_songs)
+    app.on_shutdown.append(_on_shutdown)
+    app.on_cleanup.append(_on_cleanup)
     app.router.add_get("/", handle_health)
     app.router.add_get("/health", handle_health)
+    app.router.add_route("OPTIONS", "/health", handle_remote_options)
     app.router.add_get("/diag", handle_diag)
     app.router.add_get("/stream_pcm", handle_stream_pcm)
     app.router.add_get("/proxy", handle_proxy)
@@ -1301,8 +1770,15 @@ def create_app() -> web.Application:
     app.router.add_get("/remote/ws", handle_remote_ws)
     app.router.add_get("/remote/status", handle_remote_status)
     app.router.add_post("/remote/cmd", handle_remote_cmd)
+    app.router.add_post("/remote/pc_ping", handle_remote_pc_ping)
+    app.router.add_get("/remote/brain/ws", handle_remote_brain_ws)
+    app.router.add_get("/remote/brain/voices", handle_remote_brain_voices)
+    app.router.add_post("/remote/brain/voice", handle_remote_brain_voice)
     app.router.add_route("OPTIONS", "/remote/status", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/cmd", handle_remote_options)
+    app.router.add_route("OPTIONS", "/remote/pc_ping", handle_remote_options)
+    app.router.add_route("OPTIONS", "/remote/brain/voices", handle_remote_options)
+    app.router.add_route("OPTIONS", "/remote/brain/voice", handle_remote_options)
     return app
 
 
