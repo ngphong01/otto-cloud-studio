@@ -587,7 +587,7 @@ async def handle_health(_request: web.Request) -> web.Response:
         {
             "ok": True,
             "service": "otto-music-cloud",
-            "version": "3.2",
+            "version": "3.3",
             "engines": ["jiosaavn", "zingmp3", "audius", "youtube"],
             "port": PORT,
             "ffmpeg": FFMPEG_BIN,
@@ -1013,6 +1013,69 @@ def _transcode_to_walkie_mp3(raw_audio: bytes) -> bytes | None:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+    return None
+
+
+def _transcode_to_wav_8k(raw_audio: bytes) -> bytes | None:
+    """Decode any phone recording (M4A/MP4/WAV/OGG/WebM) into compact 8kHz mono PCM16 WAV for Gemini AI."""
+    if not raw_audio or len(raw_audio) < 64:
+        return None
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(prefix="otto_ai_", suffix=".bin", delete=False) as tf:
+            tf.write(raw_audio)
+            tmp_path = tf.name
+        proc = subprocess.run(
+            [
+                FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
+                "-i", tmp_path,
+                "-vn", "-ar", "8000", "-ac", "1", "-c:a", "pcm_s16le",
+                "-f", "wav", "pipe:1",
+            ],
+            capture_output=True,
+            timeout=15.0,
+        )
+        if proc.returncode == 0 and proc.stdout and len(proc.stdout) > 512:
+            return proc.stdout
+        log.warning("AI voice wav8k transcode failed rc=%d err=%s", proc.returncode, proc.stderr.decode("utf-8", "ignore")[:180])
+    except Exception as exc:
+        log.warning("AI voice wav8k error: %s", exc)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return None
+
+
+def _pcm24k_to_walkie_mp3(pcm_bytes: bytes) -> bytes | None:
+    """Encode 24kHz mono s16le TTS PCM into crisp 44.1kHz mono 128k MP3 with 350ms tail padding."""
+    if not pcm_bytes or len(pcm_bytes) < 640:
+        return None
+    flt = (
+        "highpass=f=110,"
+        "equalizer=f=2400:t=q:w=1.1:g=2.2,"
+        "acompressor=threshold=-16dB:ratio=2.8:attack=5:release=100:makeup=2.0,"
+        "alimiter=limit=0.92,"
+        "apad=pad_dur=0.35"
+    )
+    try:
+        proc = subprocess.run(
+            [
+                FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
+                "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0",
+                "-af", flt, "-ar", "44100", "-ac", "1", "-b:a", "128k",
+                "-f", "mp3", "pipe:1",
+            ],
+            input=pcm_bytes,
+            capture_output=True,
+            timeout=15.0,
+        )
+        if proc.returncode == 0 and proc.stdout and len(proc.stdout) > 256:
+            return proc.stdout
+    except Exception as exc:
+        log.warning("TTS PCM->MP3 error: %s", exc)
     return None
 
 
@@ -2285,6 +2348,93 @@ async def handle_walkie_inbox_get(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "count": len(live_msgs), "messages": live_msgs}, headers=_cors_headers())
 
 
+async def handle_remote_ai_voice(request: web.Request) -> web.Response:
+    """Remote 4G AI Voice Chat: phone mic M4A -> Cloud Gemini AI -> Otto AI voice MP3 + actions on Otto."""
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    if EMBEDDED_BRAIN is None or not _embedded_brain_ready():
+        return web.json_response({"ok": False, "error": "cloud_brain_offline"}, status=503, headers=_cors_headers())
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
+
+    b64 = str(payload.get("audio_b64", "")).strip()
+    if "," in b64 and b64.startswith("data:"):
+        b64 = b64.split(",", 1)[1]
+    play_on_otto = bool(payload.get("play_on_otto", True))
+    try:
+        raw_audio = base64.b64decode(b64) if b64 else b""
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_base64"}, status=400, headers=_cors_headers())
+    if len(raw_audio) < 64:
+        return web.json_response({"ok": False, "error": "empty_audio"}, status=400, headers=_cors_headers())
+
+    wav_8k = await asyncio.to_thread(_transcode_to_wav_8k, raw_audio)
+    if not wav_8k:
+        return web.json_response({"ok": False, "error": "transcode_failed"}, status=422, headers=_cors_headers())
+
+    http_sess = request.app.get(EMBEDDED_BRAIN.HTTP_SESSION_KEY)
+    if http_sess is None:
+        return web.json_response({"ok": False, "error": "brain_session_unavailable"}, status=503, headers=_cors_headers())
+
+    ai_res = await EMBEDDED_BRAIN.process_remote_audio_turn(http_sess, wav_8k)
+    if not ai_res.get("ok"):
+        return web.json_response(
+            {"ok": False, "error": ai_res.get("error", "no_speech"), "reply_text": ""},
+            status=200,
+            headers=_cors_headers(),
+        )
+
+    pcm24 = ai_res.get("pcm24", b"")
+    mp3_bytes = await asyncio.to_thread(_pcm24k_to_walkie_mp3, pcm24) if pcm24 else None
+    clip_id = ""
+    reply_clip_url = ""
+    if mp3_bytes:
+        clip_id = _store_walkie_clip(mp3_bytes)
+        reply_clip_url = f"{_public_base_url(request)}/remote/walkie/clip/{clip_id}.mp3"
+
+    delivered = False
+    music_cmd = str(ai_res.get("music", "") or "")
+    has_robot = bool(REMOTE_ROBOTS.get(key) and REMOTE_ROBOTS[key].get("ws") and not REMOTE_ROBOTS[key]["ws"].closed)
+    if has_robot:
+        await _send_robot_ws_fire(key, "/api/emotion", {"emotion": ai_res.get("emotion", "happy")})
+        await EMBEDDED_BRAIN.trigger_robot_studio(
+            http_sess,
+            "",
+            ai_res.get("action", ""),
+            music_cmd,
+            int(ai_res.get("volume", -1)),
+            int(ai_res.get("volume_delta", 0)),
+            ai_res.get("auto_dance", ""),
+            ai_res.get("alarm", ""),
+            ai_res.get("alarm_tone", ""),
+        )
+        # Play Otto's spoken AI reply on Otto's speaker (unless user explicitly asked Otto to play a music track)
+        if play_on_otto and reply_clip_url and (not music_cmd or music_cmd == "__stop__"):
+            delivered = await _send_robot_ws_fire(key, "/api/music", {"action": "play", "song": reply_clip_url})
+        else:
+            delivered = True
+
+    return web.json_response(
+        {
+            "ok": True,
+            "reply_text": ai_res.get("reply_text", ""),
+            "emotion": ai_res.get("emotion", "happy"),
+            "action": ai_res.get("action", ""),
+            "music": music_cmd,
+            "voice": ai_res.get("voice", ""),
+            "delivered": delivered,
+            "reply_clip_url": reply_clip_url,
+            "bytes": len(mp3_bytes) if mp3_bytes else 0,
+            "latency_sec": ai_res.get("latency_sec", 0.0),
+        },
+        headers=_cors_headers(),
+    )
+
+
 async def handle_walkie_clear(request: web.Request) -> web.Response:
     key = _check_remote_key(request)
     if not key:
@@ -2323,6 +2473,7 @@ def create_app() -> web.Application:
     app.router.add_post("/remote/walkie/inbox_push", handle_walkie_inbox_push)
     app.router.add_get("/remote/walkie/inbox", handle_walkie_inbox_get)
     app.router.add_post("/remote/walkie/clear", handle_walkie_clear)
+    app.router.add_post("/remote/ai_voice", handle_remote_ai_voice)
     app.router.add_route("OPTIONS", "/remote/status", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/cmd", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/lock", handle_remote_options)
@@ -2333,6 +2484,7 @@ def create_app() -> web.Application:
     app.router.add_route("OPTIONS", "/remote/walkie/inbox_push", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/walkie/inbox", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/walkie/clear", handle_remote_options)
+    app.router.add_route("OPTIONS", "/remote/ai_voice", handle_remote_options)
 
     # Unified Cloud Mode (Phương án 1): mount Super-Brain OTA & Xiaozhi Opus WebSocket directly!
     brain_mod = _init_embedded_brain()

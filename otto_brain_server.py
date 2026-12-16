@@ -1408,6 +1408,72 @@ async def trigger_robot_studio(
         log.warning("Trigger robot studio (%s) failed: %s", robot_ip, exc)
 
 
+REMOTE_AI_HISTORY: list[dict[str, str]] = []
+
+
+async def process_remote_audio_turn(
+    session: aiohttp.ClientSession,
+    wav_bytes: bytes,
+) -> dict[str, Any]:
+    """Process a 1-turn voice chat sent from a remote phone mic (8kHz WAV -> Gemini AI -> 24kHz PCM + robot commands)."""
+    cfg_now = load_config()
+    t0 = time.time()
+    abort_ev = asyncio.Event()
+
+    async def _on_meta(m: dict[str, Any]) -> None:
+        req_v = m.get("voice", "")
+        if req_v and req_v in VOICE_PRESETS:
+            apply_voice_preset(req_v)
+
+    async def _on_clause(_c: str) -> None:
+        return
+
+    meta, full_reply, ttft = await stream_gemini_audio_brain(
+        session, cfg_now, wav_bytes, REMOTE_AI_HISTORY, _on_meta, _on_clause, abort_ev
+    )
+    if meta.get("ignore") or not full_reply.strip():
+        return {"ok": False, "error": "no_speech", "reply_text": "", "pcm24": b""}
+
+    cfg_now = load_config()
+    eff_action = meta.get("action", "")
+    if not eff_action and meta.get("emotion") in EMOTION_AUTO_ACTION and not meta.get("music"):
+        eff_action = EMOTION_AUTO_ACTION[meta["emotion"]]
+
+    REMOTE_AI_HISTORY.append({"role": "user", "text": "(remote phone voice)"})
+    REMOTE_AI_HISTORY.append({"role": "model", "text": full_reply})
+    del REMOTE_AI_HISTORY[:-12]
+
+    pcm_arr = await synthesize_speech_pcm(session, cfg_now, full_reply, meta.get("lang", "vi"))
+    pcm_bytes = pcm_arr.astype(np.int16).tobytes() if pcm_arr.size > 0 else b""
+    log.info(
+        "REMOTE AI VOICE turn %.2fs (TTFT=%.2fs) [%s/%s] -> '%s' (act=%s music=%s)",
+        time.time() - t0,
+        ttft,
+        meta.get("emotion", "happy"),
+        cfg_now.get("voice_preset", "nam"),
+        full_reply[:80],
+        eff_action,
+        meta.get("music", ""),
+    )
+    return {
+        "ok": True,
+        "reply_text": full_reply,
+        "emotion": meta.get("emotion", "happy"),
+        "lang": meta.get("lang", "vi"),
+        "action": eff_action,
+        "music": meta.get("music", ""),
+        "volume": meta.get("volume", -1),
+        "volume_delta": meta.get("volume_delta", 0),
+        "auto_dance": meta.get("auto_dance", ""),
+        "alarm": meta.get("alarm", ""),
+        "alarm_tone": meta.get("alarm_tone", ""),
+        "voice": cfg_now.get("voice_preset", "nam"),
+        "pcm24": pcm_bytes,
+        "latency_sec": round(time.time() - t0, 2),
+        "ttft_sec": round(ttft, 2),
+    }
+
+
 async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(heartbeat=30.0)
     await ws.prepare(request)
