@@ -21,12 +21,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import socket
+import ssl
 import tempfile
 import time
 import unicodedata
@@ -82,6 +85,35 @@ def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: flo
         return json.loads(r.read().decode("utf-8", errors="ignore"))
 
 
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    """Force IPv4 sockets so IPv4-locked googlevideo.com tokens never get 403 on dual-stack IPv6 ISPs."""
+
+    def connect(self) -> None:
+        err: OSError | None = None
+        for af, st, pr, _, sa in socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM):
+            s = socket.socket(af, st, pr)
+            if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                s.settimeout(self.timeout)
+            try:
+                s.connect(sa)
+                self.sock = self._context.wrap_socket(s, server_hostname=self.host)
+                return
+            except OSError as exc:
+                err = exc
+                s.close()
+        if err is not None:
+            raise err
+        super().connect()
+
+
+class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_IPv4HTTPSConnection, req, context=self._context)
+
+
+_IPV4_OPENER = urllib.request.build_opener(_IPv4HTTPSHandler(context=ssl.create_default_context()))
+
+
 def _url_is_reachable(
     url: str,
     timeout: float = 5.5,
@@ -93,7 +125,8 @@ def _url_is_reachable(
             hdr.update(headers)
             hdr["Range"] = "bytes=0-65535"
         req = urllib.request.Request(url, headers=hdr)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        open_fn = _IPV4_OPENER.open if "googlevideo.com" in url else urllib.request.urlopen
+        with open_fn(req, timeout=timeout) as r:
             data = r.read(4096)
             return r.status in (200, 206) and len(data) > 512
     except Exception:
@@ -658,7 +691,7 @@ def _download_googlevideo_cached(
                     end_b = min(end_b, total_len - 1)
                 h["Range"] = f"bytes={offset}-{end_b}"
                 req = urllib.request.Request(media_url, headers=h)
-                with urllib.request.urlopen(req, timeout=10) as r:
+                with _IPV4_OPENER.open(req, timeout=10) as r:
                     cr = r.headers.get("Content-Range", "")
                     if "/" in cr:
                         try:
