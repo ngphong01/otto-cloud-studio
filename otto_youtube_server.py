@@ -694,6 +694,9 @@ async def _stream_ffmpeg_mp3(
     await resp.prepare(request)
 
     total_sent = 0
+    burst_bytes = 96 * 1024       # Fast 96KB burst (~6s audio) -> instant playback start!
+    pace_bps = 22 * 1024          # Steady 22KB/s pacing (~1.38x of 128kbps MP3) prevents ESP32 LAN RX overflow
+    pace_t0 = 0.0
     try:
         assert proc.stdout is not None
         while True:
@@ -702,8 +705,16 @@ async def _stream_ffmpeg_mp3(
                 break
             await resp.write(chunk)
             total_sent += len(chunk)
+            if total_sent > burst_bytes:
+                if pace_t0 == 0.0:
+                    pace_t0 = time.monotonic()
+                else:
+                    target_elapsed = (total_sent - burst_bytes) / pace_bps
+                    actual_elapsed = time.monotonic() - pace_t0
+                    if target_elapsed > actual_elapsed:
+                        await asyncio.sleep(min(0.25, target_elapsed - actual_elapsed))
         await resp.write_eof()
-    except (ConnectionResetError, asyncio.CancelledError, web.HTTPException):
+    except (ConnectionError, ConnectionResetError, asyncio.CancelledError, web.HTTPException):
         log.info("Client stopped stream [%s] after %d bytes", label, total_sent)
     finally:
         if proc.returncode is None:
