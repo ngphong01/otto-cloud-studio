@@ -28,6 +28,7 @@ import re
 import secrets
 import shutil
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -45,8 +46,8 @@ HOST = os.environ.get("OTTO_MUSIC_HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", os.environ.get("OTTO_MUSIC_PORT", "5005")))
 
 SEARCH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-PROXY_URL_CACHE: dict[str, tuple[float, str]] = {}
-YT_URL_CACHE: dict[str, tuple[float, str]] = {}
+PROXY_URL_CACHE: dict[str, tuple[float, str, dict[str, str]]] = {}
+YT_URL_CACHE: dict[str, tuple[float, str, dict[str, str]]] = {}
 SEARCH_TTL_SEC = 900
 URL_TTL_SEC = 1800
 
@@ -79,12 +80,17 @@ def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: flo
         return json.loads(r.read().decode("utf-8", errors="ignore"))
 
 
-def _url_is_reachable(url: str, timeout: float = 4.0) -> bool:
+def _url_is_reachable(
+    url: str,
+    timeout: float = 4.0,
+    headers: dict[str, str] | None = None,
+) -> bool:
     try:
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-1023"},
-        )
+        hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Range": "bytes=0-1023"}
+        if headers:
+            hdr.update(headers)
+            hdr["Range"] = "bytes=0-1023"
+        req = urllib.request.Request(url, headers=hdr)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = r.read(256)
             return r.status in (200, 206) and len(data) > 64
@@ -92,48 +98,145 @@ def _url_is_reachable(url: str, timeout: float = 4.0) -> bool:
         return False
 
 
-# ---------- Source 1: Warm In-Process YouTube (yt-dlp) ----------
+_NOISE_WORDS = {
+    "official", "music", "video", "mv", "lyric", "lyrics", "audio", "hd", "4k",
+    "full", "feat", "ft", "prod", "visualizer", "remastered", "original",
+    "topic", "channel", "entertainment", "records", "version", "ver", "live",
+    "nhac", "bai", "hat", "the", "and", "with", "by", "x",
+}
+
+
+def _strip_accents_lower(text: str) -> str:
+    s = (text or "").replace("đ", "d").replace("Đ", "d").lower()
+    s = unicodedata.normalize("NFD", s)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _tokenize_match(text: str) -> list[str]:
+    norm = _strip_accents_lower(text)
+    toks = [t for t in norm.split() if len(t) >= 2 and t not in _NOISE_WORDS]
+    return toks or [t for t in norm.split() if t]
+
+
+def _match_score(query: str, title: str, artist: str = "") -> float:
+    """Compute strict relevance score in [0.0, 1.0] so wrong random songs are rejected."""
+    q_norm = _strip_accents_lower(query)
+    t_norm = _strip_accents_lower(title)
+    c_norm = _strip_accents_lower(f"{title} {artist}")
+    if not q_norm or not t_norm:
+        return 0.0
+    if q_norm == t_norm or (len(q_norm) >= 6 and (q_norm in t_norm or t_norm in q_norm)):
+        return 0.96
+
+    q_toks = set(_tokenize_match(query))
+    t_toks = set(_tokenize_match(title))
+    c_toks = set(_tokenize_match(f"{title} {artist}"))
+    if not q_toks or not c_toks:
+        return 0.0
+
+    hit_all = len(q_toks & c_toks)
+    hit_title = len(q_toks & t_toks)
+    recall_all = hit_all / len(q_toks)
+    recall_title = hit_title / len(q_toks)
+    prec_title = hit_title / max(1, len(t_toks))
+    score = 0.55 * recall_all + 0.30 * recall_title + 0.15 * prec_title
+    # Penalize if NONE of the candidate title tokens match the query at all
+    if hit_title == 0:
+        score *= 0.35
+    return round(min(1.0, score), 3)
+
+
+# ---------- Source 1: Warm In-Process YouTube (yt-dlp, tv_embedded first!) ----------
 
 def _yt_extract_stream(query_or_vid: str, is_vid: bool = False) -> dict[str, Any] | None:
     target = f"https://www.youtube.com/watch?v={query_or_vid}" if is_vid else f"ytsearch1:{query_or_vid}"
+    clients_to_try = [["tv_embedded"], ["tv"], ["android_vr"]]
+    for client in clients_to_try:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+            "noplaylist": True,
+            "source_address": "0.0.0.0",
+            "socket_timeout": 5,
+            "extractor_args": {"youtube": {"player_client": client}},
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target, download=False)
+                if not info:
+                    continue
+                if "entries" in info:
+                    entries = [e for e in (info.get("entries") or []) if e]
+                    if not entries:
+                        continue
+                    info = entries[0]
+                stream_url = info.get("url")
+                hdrs = dict(info.get("http_headers") or {})
+                if not stream_url:
+                    for fmt in reversed(info.get("formats") or []):
+                        if fmt.get("acodec") not in (None, "none") and fmt.get("url"):
+                            stream_url = fmt["url"]
+                            if fmt.get("http_headers"):
+                                hdrs.update(fmt["http_headers"])
+                            break
+                if stream_url and _url_is_reachable(stream_url, timeout=3.5, headers=hdrs):
+                    vid = info.get("id", query_or_vid)
+                    YT_URL_CACHE[vid] = (time.time(), stream_url, hdrs)
+                    return {
+                        "id": vid,
+                        "title": info.get("title") or query_or_vid,
+                        "artist": info.get("uploader") or "YouTube",
+                        "duration": int(info.get("duration") or 240),
+                        "direct_url": stream_url,
+                        "http_headers": hdrs,
+                        "match_score": 1.0,
+                        "source": "youtube",
+                    }
+        except Exception as exc:
+            log.info("YouTube extract client=%s skipped (%s)", client, str(exc)[:120])
+    return None
+
+
+# ---------- Source 1b: SoundCloud (V-Pop, Remixes, TikTok, Global — no YT IP block!) ----------
+
+def _search_soundcloud(query: str) -> dict[str, Any] | None:
     opts = {
         "quiet": True,
         "no_warnings": True,
-        "format": "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+        "format": "bestaudio/best",
         "noplaylist": True,
-        "source_address": "0.0.0.0",
         "socket_timeout": 5,
-        "extractor_args": {"youtube": {"player_client": ["android_vr", "tv"]}},
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(target, download=False)
-            if not info:
-                return None
-            if "entries" in info:
-                entries = [e for e in (info.get("entries") or []) if e]
-                if not entries:
-                    return None
-                info = entries[0]
-            stream_url = info.get("url")
-            if not stream_url:
-                for fmt in reversed(info.get("formats") or []):
-                    if fmt.get("acodec") not in (None, "none") and fmt.get("url"):
-                        stream_url = fmt["url"]
-                        break
-            if stream_url and _url_is_reachable(stream_url, timeout=3.0):
-                vid = info.get("id", query_or_vid)
-                YT_URL_CACHE[vid] = (time.time(), stream_url)
-                return {
-                    "id": vid,
-                    "title": info.get("title") or query_or_vid,
-                    "artist": info.get("uploader") or "YouTube",
-                    "duration": int(info.get("duration") or 240),
-                    "direct_url": stream_url,
-                    "source": "youtube",
-                }
+            info = ydl.extract_info(f"scsearch3:{query}", download=False)
+            entries = [e for e in (info.get("entries") or []) if e and e.get("url")]
+            best: dict[str, Any] | None = None
+            best_score = -1.0
+            for e in entries:
+                dur = int(e.get("duration") or 0)
+                if dur < 35:
+                    continue
+                title = str(e.get("title") or "")
+                artist = str(e.get("uploader") or "SoundCloud")
+                sc = _match_score(query, title, artist)
+                if sc > best_score:
+                    best_score = sc
+                    best = {
+                        "title": title or query,
+                        "artist": artist,
+                        "duration": dur or 210,
+                        "direct_url": e["url"],
+                        "http_headers": dict(e.get("http_headers") or {}),
+                        "match_score": sc,
+                        "source": "soundcloud",
+                    }
+            return best
     except Exception as exc:
-        log.info("YouTube extract skipped (%s)", str(exc)[:140])
+        log.info("SoundCloud skipped: %s", str(exc)[:120])
     return None
 
 
@@ -143,9 +246,10 @@ def _search_jiosaavn(query: str) -> dict[str, Any] | None:
     try:
         q = urllib.parse.quote(query)
         data = _http_get_json(
-            f"https://jiosaavn-api-privatecvc2.vercel.app/search/songs?limit=4&query={q}",
-            timeout=6.0,
+            f"https://jiosaavn-api-privatecvc2.vercel.app/search/songs?limit=6&query={q}",
+            timeout=5.0,
         )
+        scored: list[tuple[float, dict[str, Any], str]] = []
         for s in data.get("data", {}).get("results", []):
             dls = s.get("downloadUrl") or []
             best_url = ""
@@ -156,13 +260,22 @@ def _search_jiosaavn(query: str) -> dict[str, Any] | None:
                     break
                 if u:
                     best_url = u
-            if best_url and _url_is_reachable(best_url, timeout=4.0):
+            if not best_url:
+                continue
+            title = str(s.get("name") or "")
+            artist = str(s.get("primaryArtists") or "JioSaavn")
+            sc = _match_score(query, title, artist)
+            scored.append((sc, s, best_url))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        for sc, s, best_url in scored[:3]:
+            if _url_is_reachable(best_url, timeout=3.5):
                 return {
                     "title": s.get("name") or query,
                     "artist": s.get("primaryArtists") or "JioSaavn",
                     "duration": int(s.get("duration") or 210),
                     "direct_url": best_url,
                     "needs_transcode": True,
+                    "match_score": sc,
                     "source": "jiosaavn",
                 }
     except Exception as exc:
@@ -192,16 +305,18 @@ def _search_zingmp3(query: str) -> dict[str, Any] | None:
     global _ZING_COOKIE
     try:
         q = urllib.parse.quote(query)
-        sdata = _http_get_json(f"https://ac.zingmp3.vn/v1/web/ac-suggestions?query={q}", timeout=5.0)
+        sdata = _http_get_json(f"https://ac.zingmp3.vn/v1/web/ac-suggestions?query={q}", timeout=4.5)
         candidates = []
         for grp in sdata.get("data", {}).get("items", []):
             for it in grp.get("suggestions", []):
                 if it.get("type") == 1 and it.get("id"):
-                    candidates.append(it)
-                    if len(candidates) >= 5:
-                        break
+                    artists = it.get("artists") or []
+                    aname = artists[0].get("name", "") if artists else ""
+                    sc = _match_score(query, str(it.get("title") or ""), aname)
+                    candidates.append((sc, it))
         if not candidates:
             return None
+        candidates.sort(key=lambda x: x[0], reverse=True)
 
         api_key = "88265e23d4284f25963e6eedac8fbfa3"
         secret = b"2aa2d1c561e809b267f3638c4a307aab"
@@ -209,18 +324,18 @@ def _search_zingmp3(query: str) -> dict[str, Any] | None:
         ctime = str(int(time.time()))
         cookie = _get_zing_cookie()
 
-        for cand in candidates:
+        for sc, cand in candidates[:5]:
             sid = cand["id"]
             param = f"ctime={ctime}id={sid}version=1.6.34"
             h256 = hashlib.sha256(param.encode()).hexdigest()
             sig = hmac.new(secret, (path + h256).encode(), hashlib.sha512).hexdigest()
             surl = f"https://zingmp3.vn{path}?id={sid}&ctime={ctime}&version=1.6.34&sig={sig}&apiKey={api_key}"
             hdrs = {"Cookie": cookie} if cookie else {}
-            mdata = _http_get_json(surl, headers=hdrs, timeout=5.0)
+            mdata = _http_get_json(surl, headers=hdrs, timeout=4.5)
             if mdata.get("err") == -201:
                 _ZING_COOKIE = ""
                 cookie = _get_zing_cookie()
-                mdata = _http_get_json(surl, headers={"Cookie": cookie}, timeout=5.0)
+                mdata = _http_get_json(surl, headers={"Cookie": cookie}, timeout=4.5)
             mp3_url = (mdata.get("data") or {}).get("128", "")
             if isinstance(mp3_url, str) and mp3_url.startswith("http"):
                 artists = cand.get("artists") or []
@@ -231,6 +346,7 @@ def _search_zingmp3(query: str) -> dict[str, Any] | None:
                     "duration": int(cand.get("duration") or 240),
                     "direct_url": mp3_url,
                     "needs_transcode": False,
+                    "match_score": sc,
                     "source": "zingmp3",
                 }
     except Exception as exc:
@@ -242,18 +358,22 @@ def _search_zingmp3(query: str) -> dict[str, Any] | None:
 
 def _search_audius(query: str) -> dict[str, Any] | None:
     try:
-        q = urllib.parse.urlencode({"query": query, "limit": 5, "app_name": "otto"})
-        data = _http_get_json(f"https://api.audius.co/v1/tracks/search?{q}", timeout=6.0)
+        q = urllib.parse.urlencode({"query": query, "limit": 6, "app_name": "otto"})
+        data = _http_get_json(f"https://api.audius.co/v1/tracks/search?{q}", timeout=5.0)
         best = None
+        best_score = -1.0
         for tr in data.get("data", []):
             if not tr.get("id") or tr.get("is_streamable") is False:
                 continue
             dur = int(tr.get("duration") or 0)
-            if dur < 45 and best is not None:
+            if dur < 40:
                 continue
-            best = tr
-            if dur >= 45:
-                break
+            title = str(tr.get("title") or "")
+            artist = str((tr.get("user") or {}).get("name") or "Audius")
+            sc = _match_score(query, title, artist)
+            if sc > best_score:
+                best_score = sc
+                best = tr
         if best:
             tid = best["id"]
             return {
@@ -262,6 +382,7 @@ def _search_audius(query: str) -> dict[str, Any] | None:
                 "duration": int(best.get("duration") or 200),
                 "direct_url": f"https://api.audius.co/v1/tracks/{tid}/stream?app_name=otto",
                 "needs_transcode": False,
+                "match_score": best_score,
                 "source": "audius",
             }
     except Exception as exc:
@@ -304,18 +425,20 @@ def _fetch_yt_oembed(vid: str) -> tuple[str, str] | None:
     return None
 
 
-async def _resolve_best_song_async(query: str) -> dict[str, Any] | None:
-    """Resolve YouTube links OR race fast music catalogs (<0.5s!), routing through Studio EQ + Seek proxy."""
+async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[str, Any] | None:
+    """Resolve exact YouTube video audio OR race music catalogs with strict relevance scoring."""
     def _wrap(res: dict[str, Any], override_title: str = "") -> dict[str, Any]:
         # Always proxy through /proxy?id=... so ALL tracks get Studio Micro-Speaker EQ + ?ss= instant seeking!
         tok = secrets.token_hex(6)
-        PROXY_URL_CACHE[tok] = (time.time(), res["direct_url"])
+        hdrs = dict(res.get("http_headers") or {})
+        PROXY_URL_CACHE[tok] = (time.time(), res["direct_url"], hdrs)
         return {
             "title": override_title or res["title"],
             "artist": res["artist"],
             "duration": res["duration"],
             "audio_url": f"/proxy?id={tok}",
             "source": res["source"],
+            "match_score": float(res.get("match_score", 1.0)),
             "seekable": True,
         }
 
@@ -326,13 +449,15 @@ async def _resolve_best_song_async(query: str) -> dict[str, Any] | None:
         yt_task = asyncio.create_task(asyncio.to_thread(_yt_extract_stream, yt_vid, True))
         oe_task = asyncio.create_task(asyncio.to_thread(_fetch_yt_oembed, yt_vid))
         try:
-            yt_r = await asyncio.wait_for(yt_task, timeout=5.5)
+            yt_r = await asyncio.wait_for(yt_task, timeout=7.0)
         except Exception:
             yt_r = None
         if yt_r and yt_r.get("direct_url"):
             oe_task.cancel()
+            log.info("YouTube DIRECT exact audio extracted for %s -> %s", yt_vid, yt_r.get("title"))
             return _wrap(yt_r)
-        # Fallback if Render datacenter IP hits YouTube bot gate: use oEmbed title -> instant studio match!
+
+        # Fallback ONLY if Render datacenter IP is bot-blocked: match exact title with STRICT similarity >= 0.42!
         try:
             oe = await asyncio.wait_for(oe_task, timeout=2.5)
         except Exception:
@@ -340,12 +465,14 @@ async def _resolve_best_song_async(query: str) -> dict[str, Any] | None:
         if oe:
             yt_title, yt_author = oe
             clean_q = _clean_yt_title_for_search(yt_title, yt_author)
-            log.info("YouTube oEmbed '%s' -> searching studio audio: '%s'", yt_title, clean_q)
-            matched = await _resolve_best_song_async(clean_q)
+            log.info("YouTube oEmbed '%s' -> strict match search: '%s'", yt_title, clean_q)
+            matched = await _resolve_best_song_async(clean_q, min_score=0.42)
             if matched:
-                matched["title"] = yt_title
+                if matched.get("match_score", 0.0) >= 0.58:
+                    matched["title"] = yt_title
                 matched["source"] = f"youtube+{matched['source']}"
                 return matched
+            log.warning("YouTube fallback rejected all low-relevance candidates for '%s'", yt_title)
         return None
 
     async def run_engine(fn, name: str, timeout_s: float):
@@ -357,15 +484,17 @@ async def _resolve_best_song_async(query: str) -> dict[str, Any] | None:
 
     has_vn = any(ord(ch) > 127 for ch in query)
     tasks = {
-        asyncio.create_task(run_engine(_search_zingmp3, "zingmp3", 2.8)),
+        asyncio.create_task(run_engine(_search_zingmp3, "zingmp3", 3.2)),
+        asyncio.create_task(run_engine(_search_soundcloud, "soundcloud", 4.5)),
         asyncio.create_task(run_engine(_search_jiosaavn, "jiosaavn", 3.0)),
-        asyncio.create_task(run_engine(_search_audius, "audius", 2.8)),
+        asyncio.create_task(run_engine(_search_audius, "audius", 3.0)),
     }
-    preferred = "zingmp3" if has_vn else "jiosaavn"
-    fallback_res: dict[str, Any] | None = None
 
+    best_res: dict[str, Any] | None = None
+    best_score = -1.0
     pending = set(tasks)
-    deadline = time.time() + 3.2
+    deadline = time.time() + (4.5 if min_score > 0 else 3.6)
+
     while pending:
         rem = max(0.05, deadline - time.time())
         done, pending = await asyncio.wait(pending, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
@@ -375,25 +504,33 @@ async def _resolve_best_song_async(query: str) -> dict[str, Any] | None:
             name, res = t.result()
             if not res:
                 continue
-            if name == preferred or (not has_vn and res):
+            sc = float(res.get("match_score", 0.0))
+            # Slight preference for ZingMP3 / SoundCloud on Vietnamese queries
+            eff = sc + (0.06 if (has_vn and name in ("zingmp3", "soundcloud")) else 0.0)
+            if eff > best_score:
+                best_score = eff
+                best_res = res
+            # Fast-return immediately on a strong high-confidence match!
+            if sc >= 0.72 and (not has_vn or name in ("zingmp3", "soundcloud")):
                 for p in pending:
                     p.cancel()
-                return _wrap(res)
-            if fallback_res is None:
-                fallback_res = res
-                deadline = min(deadline, time.time() + 0.45)
+                return _wrap(best_res)
+            if sc >= 0.60 and min_score == 0.0:
+                deadline = min(deadline, time.time() + 0.55)
 
     for p in pending:
         p.cancel()
-    if fallback_res:
-        return _wrap(fallback_res)
 
-    try:
-        yt_r = await asyncio.wait_for(asyncio.to_thread(_yt_extract_stream, query, False), timeout=7.5)
-    except Exception:
-        yt_r = None
-    if yt_r:
-        return _wrap(yt_r)
+    if best_res and float(best_res.get("match_score", 0.0)) >= min_score:
+        return _wrap(best_res)
+
+    if min_score == 0.0:
+        try:
+            yt_r = await asyncio.wait_for(asyncio.to_thread(_yt_extract_stream, query, False), timeout=6.5)
+        except Exception:
+            yt_r = None
+        if yt_r:
+            return _wrap(yt_r)
     return None
 
 
@@ -482,20 +619,35 @@ async def _stream_ffmpeg_mp3(
     media_url: str,
     label: str,
     start_sec: int = 0,
+    extra_headers: dict[str, str] | None = None,
 ) -> web.StreamResponse:
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    hdr_lines: list[str] = []
+    if extra_headers:
+        for k, v in extra_headers.items():
+            kl = k.lower()
+            if kl == "user-agent":
+                ua = str(v)
+            elif kl in ("referer", "origin", "cookie", "accept-language"):
+                hdr_lines.append(f"{k}: {v}")
+
     ffmpeg_cmd = [
         FFMPEG_BIN,
         "-hide_banner",
         "-loglevel",
         "error",
         "-probesize",
-        "16384",
+        "65536",
         "-analyzeduration",
-        "150000",
+        "400000",
         "-fflags",
         "nobuffer",
         "-user_agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        ua,
+    ]
+    if hdr_lines:
+        ffmpeg_cmd += ["-headers", "\r\n".join(hdr_lines) + "\r\n"]
+    ffmpeg_cmd += [
         "-reconnect",
         "1",
         "-reconnect_streamed",
@@ -577,7 +729,8 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
     entry = PROXY_URL_CACHE.get(tok)
     if not entry or (time.time() - entry[0]) > URL_TTL_SEC:
         return web.Response(status=404, text="stream expired")
-    return await _stream_ffmpeg_mp3(request, entry[1], f"proxy:{tok}", start_sec=ss)
+    hdrs = entry[2] if len(entry) >= 3 else None
+    return await _stream_ffmpeg_mp3(request, entry[1], f"proxy:{tok}", start_sec=ss, extra_headers=hdrs)
 
 
 async def handle_play(request: web.Request) -> web.StreamResponse:
@@ -590,12 +743,14 @@ async def handle_play(request: web.Request) -> web.StreamResponse:
         ss = 0
     cached = YT_URL_CACHE.get(vid)
     media_url = cached[1] if (cached and (time.time() - cached[0]) < URL_TTL_SEC) else None
+    hdrs = cached[2] if (cached and len(cached) >= 3 and (time.time() - cached[0]) < URL_TTL_SEC) else None
     if not media_url:
         res = await asyncio.to_thread(_yt_extract_stream, vid, True)
         media_url = res["direct_url"] if res else None
+        hdrs = res.get("http_headers") if res else None
     if not media_url:
         return web.Response(status=502, text="youtube stream unavailable")
-    return await _stream_ffmpeg_mp3(request, media_url, f"yt:{vid}", start_sec=ss)
+    return await _stream_ffmpeg_mp3(request, media_url, f"yt:{vid}", start_sec=ss, extra_headers=hdrs)
 
 
 async def handle_apk(_request: web.Request) -> web.StreamResponse:
