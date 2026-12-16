@@ -700,6 +700,11 @@ def _download_googlevideo_cached(
     return None
 
 
+class RawStreamResponse(web.StreamResponse):
+    """Non-chunked HTTP/1.1 Connection: close stream (avoids ESP32 esp-ml307 chunked CRLF early-EOF bug)."""
+    _length_check = False
+
+
 async def _stream_ffmpeg_mp3(
     request: web.Request,
     media_url: str,
@@ -780,7 +785,7 @@ async def _stream_ffmpeg_mp3(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    resp = web.StreamResponse(
+    resp = RawStreamResponse(
         status=200,
         headers={
             "Content-Type": "audio/mpeg",
@@ -788,6 +793,7 @@ async def _stream_ffmpeg_mp3(
             "X-Audio-Source": "Otto-Cloud-MP3-Fast",
         },
     )
+    resp.force_close()
     await resp.prepare(request)
 
     total_sent = 0
