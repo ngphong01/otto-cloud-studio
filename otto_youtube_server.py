@@ -84,18 +84,18 @@ def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: flo
 
 def _url_is_reachable(
     url: str,
-    timeout: float = 4.0,
+    timeout: float = 5.5,
     headers: dict[str, str] | None = None,
 ) -> bool:
     try:
-        hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Range": "bytes=0-1023"}
+        hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Range": "bytes=0-65535"}
         if headers:
             hdr.update(headers)
-            hdr["Range"] = "bytes=0-1023"
+            hdr["Range"] = "bytes=0-65535"
         req = urllib.request.Request(url, headers=hdr)
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = r.read(256)
-            return r.status in (200, 206) and len(data) > 64
+            data = r.read(4096)
+            return r.status in (200, 206) and len(data) > 512
     except Exception:
         return False
 
@@ -154,7 +154,7 @@ def _match_score(query: str, title: str, artist: str = "") -> float:
 
 def _yt_extract_stream(query_or_vid: str, is_vid: bool = False) -> dict[str, Any] | None:
     target = f"https://www.youtube.com/watch?v={query_or_vid}" if is_vid else f"ytsearch1:{query_or_vid}"
-    clients_to_try = [["tv_embedded"]] if os.environ.get("RENDER") else [["tv_embedded"], ["tv"], ["android_vr"]]
+    clients_to_try = [["tv_embedded"]] if os.environ.get("RENDER") else [["tv_embedded"], ["tv_embedded"], ["android_vr"]]
     for client in clients_to_try:
         opts = {
             "quiet": True,
@@ -184,7 +184,7 @@ def _yt_extract_stream(query_or_vid: str, is_vid: bool = False) -> dict[str, Any
                             if fmt.get("http_headers"):
                                 hdrs.update(fmt["http_headers"])
                             break
-                if stream_url and _url_is_reachable(stream_url, timeout=3.5, headers=hdrs):
+                if stream_url and _url_is_reachable(stream_url, timeout=5.5, headers=hdrs):
                     vid = info.get("id", query_or_vid)
                     YT_URL_CACHE[vid] = (time.time(), stream_url, hdrs)
                     return {
