@@ -269,26 +269,8 @@ def _search_audius(query: str) -> dict[str, Any] | None:
 
 
 async def _resolve_best_song_async(query: str) -> dict[str, Any] | None:
-    """Query fast REST music catalogs concurrently (<1.5s!), falling back to YouTube if needed."""
-    async def safe_call(fn, *args, timeout_s: float = 3.5):
-        try:
-            return await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout=timeout_s)
-        except Exception:
-            return None
-
-    # Race ZingMP3 (V-Pop) + JioSaavn (40M+ US-UK/K-Pop Studio) + Audius (320k Remix/EDM/Lofi) concurrently!
-    zing_r, saavn_r, audius_r = await asyncio.gather(
-        safe_call(_search_zingmp3, query, timeout_s=3.5),
-        safe_call(_search_jiosaavn, query, timeout_s=4.0),
-        safe_call(_search_audius, query, timeout_s=3.5),
-    )
-
-    # Smart language preference: if query looks Vietnamese or ZingMP3 matched cleanly, prefer Zing -> JioSaavn -> Audius
-    has_vn = any(ord(ch) > 127 for ch in query)
-    order = [zing_r, saavn_r, audius_r] if has_vn else [saavn_r, zing_r, audius_r]
-    for res in order:
-        if not res:
-            continue
+    """Race fast REST music catalogs with FIRST_COMPLETED (<0.5s!), falling back to YouTube only on miss."""
+    def _wrap(res: dict[str, Any]) -> dict[str, Any]:
         if res.get("needs_transcode"):
             tok = secrets.token_hex(6)
             PROXY_URL_CACHE[tok] = (time.time(), res["direct_url"])
@@ -303,8 +285,53 @@ async def _resolve_best_song_async(query: str) -> dict[str, Any] | None:
             "source": res["source"],
         }
 
+    async def run_engine(fn, name: str, timeout_s: float):
+        try:
+            res = await asyncio.wait_for(asyncio.to_thread(fn, query), timeout=timeout_s)
+            return (name, res)
+        except Exception:
+            return (name, None)
+
+    has_vn = any(ord(ch) > 127 for ch in query)
+    tasks = {
+        asyncio.create_task(run_engine(_search_zingmp3, "zingmp3", 2.8)),
+        asyncio.create_task(run_engine(_search_jiosaavn, "jiosaavn", 3.0)),
+        asyncio.create_task(run_engine(_search_audius, "audius", 2.8)),
+    }
+    preferred = "zingmp3" if has_vn else "jiosaavn"
+    fallback_res: dict[str, Any] | None = None
+
+    pending = set(tasks)
+    deadline = time.time() + 3.2
+    while pending:
+        rem = max(0.05, deadline - time.time())
+        done, pending = await asyncio.wait(pending, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            break
+        for t in done:
+            name, res = t.result()
+            if not res:
+                continue
+            # Return IMMEDIATELY on preferred engine OR if non-VN query hits any fast engine!
+            if name == preferred or (not has_vn and res):
+                for p in pending:
+                    p.cancel()
+                return _wrap(res)
+            if fallback_res is None:
+                fallback_res = res
+                # For VN queries where JioSaavn/Audius responded first, wait max 0.45s more for ZingMP3
+                deadline = min(deadline, time.time() + 0.45)
+
+    for p in pending:
+        p.cancel()
+    if fallback_res:
+        return _wrap(fallback_res)
+
     # Final fallback: YouTube (yt-dlp)
-    yt_r = await safe_call(_yt_extract_stream, query, False, timeout_s=8.0)
+    try:
+        yt_r = await asyncio.wait_for(asyncio.to_thread(_yt_extract_stream, query, False), timeout=7.5)
+    except Exception:
+        yt_r = None
     if yt_r:
         tok = secrets.token_hex(6)
         PROXY_URL_CACHE[tok] = (time.time(), yt_r["direct_url"])
@@ -393,6 +420,12 @@ async def _stream_ffmpeg_mp3(request: web.Request, media_url: str, label: str) -
         "-hide_banner",
         "-loglevel",
         "error",
+        "-probesize",
+        "16384",
+        "-analyzeduration",
+        "150000",
+        "-fflags",
+        "nobuffer",
         "-user_agent",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
         "-reconnect",
@@ -400,23 +433,25 @@ async def _stream_ffmpeg_mp3(request: web.Request, media_url: str, label: str) -
         "-reconnect_streamed",
         "1",
         "-reconnect_delay_max",
-        "3",
+        "2",
         "-i",
         media_url,
         "-vn",
         "-acodec",
         "libmp3lame",
         "-b:a",
-        "128k",
+        "96k",
         "-ar",
         "44100",
         "-ac",
+        "1",
+        "-flush_packets",
         "1",
         "-f",
         "mp3",
         "pipe:1",
     ]
-    log.info("Transcoding MP3 stream [%s]", label)
+    log.info("Transcoding fast MP3 stream [%s]", label)
     proc = await asyncio.create_subprocess_exec(
         *ffmpeg_cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -427,7 +462,7 @@ async def _stream_ffmpeg_mp3(request: web.Request, media_url: str, label: str) -
         headers={
             "Content-Type": "audio/mpeg",
             "Cache-Control": "no-cache",
-            "X-Audio-Source": "Otto-Cloud-MP3-128k",
+            "X-Audio-Source": "Otto-Cloud-MP3-Fast",
         },
     )
     await resp.prepare(request)
@@ -436,7 +471,7 @@ async def _stream_ffmpeg_mp3(request: web.Request, media_url: str, label: str) -
     try:
         assert proc.stdout is not None
         while True:
-            chunk = await proc.stdout.read(8192)
+            chunk = await proc.stdout.read(2048)
             if not chunk:
                 break
             await resp.write(chunk)
@@ -699,8 +734,209 @@ async def handle_remote_ui(_request: web.Request) -> web.Response:
     return web.Response(text=REMOTE_WEB_HTML, content_type="text/html", charset="utf-8")
 
 
+# ---------- Accurate Vietnam Weather API (Open-Meteo, UTC+7) ----------
+
+VN_CITIES: dict[str, tuple[str, float, float]] = {
+    "hanoi": ("Hà Nội", 21.0285, 105.8542),
+    "ha noi": ("Hà Nội", 21.0285, 105.8542),
+    "hà nội": ("Hà Nội", 21.0285, 105.8542),
+    "hcm": ("TP. Hồ Chí Minh", 10.8231, 106.6297),
+    "saigon": ("TP. Hồ Chí Minh", 10.8231, 106.6297),
+    "ho chi minh": ("TP. Hồ Chí Minh", 10.8231, 106.6297),
+    "tp. hồ chí minh": ("TP. Hồ Chí Minh", 10.8231, 106.6297),
+    "danang": ("Đà Nẵng", 16.0544, 108.2022),
+    "da nang": ("Đà Nẵng", 16.0544, 108.2022),
+    "đà nẵng": ("Đà Nẵng", 16.0544, 108.2022),
+    "haiphong": ("Hải Phòng", 20.8449, 106.6881),
+    "hai phong": ("Hải Phòng", 20.8449, 106.6881),
+    "hải phòng": ("Hải Phòng", 20.8449, 106.6881),
+    "cantho": ("Cần Thơ", 10.0452, 105.7469),
+    "can tho": ("Cần Thơ", 10.0452, 105.7469),
+    "cần thơ": ("Cần Thơ", 10.0452, 105.7469),
+    "nhatrang": ("Nha Trang", 12.2388, 109.1967),
+    "nha trang": ("Nha Trang", 12.2388, 109.1967),
+    "dalat": ("Đà Lạt", 11.9404, 108.4583),
+    "da lat": ("Đà Lạt", 11.9404, 108.4583),
+    "đà lạt": ("Đà Lạt", 11.9404, 108.4583),
+    "hue": ("Huế", 16.4637, 107.5909),
+    "huế": ("Huế", 16.4637, 107.5909),
+    "bacninh": ("Bắc Ninh", 21.1861, 106.0763),
+    "bac ninh": ("Bắc Ninh", 21.1861, 106.0763),
+    "bắc ninh": ("Bắc Ninh", 21.1861, 106.0763),
+    "halong": ("Hạ Long", 20.9712, 107.0448),
+    "ha long": ("Hạ Long", 20.9712, 107.0448),
+    "vungtau": ("Vũng Tàu", 10.4114, 107.1362),
+    "vung tau": ("Vũng Tàu", 10.4114, 107.1362),
+    "vinh": ("TP. Vinh", 18.6796, 105.6813),
+    "thanhhoa": ("Thanh Hóa", 19.8067, 105.7852),
+    "thanh hoa": ("Thanh Hóa", 19.8067, 105.7852),
+    "thainguyen": ("Thái Nguyên", 21.5672, 105.8252),
+    "thai nguyen": ("Thái Nguyên", 21.5672, 105.8252),
+    "namdinh": ("Nam Định", 20.4388, 106.1621),
+    "nam dinh": ("Nam Định", 20.4388, 106.1621),
+    "bienhoa": ("Biên Hòa", 10.9465, 106.8235),
+    "binhduong": ("Bình Dương", 11.3254, 106.4770),
+    "phuquoc": ("Phú Quốc", 10.2899, 103.9840),
+}
+
+WEATHER_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def _wmo_vi(code: int, is_day: int = 1) -> tuple[str, str]:
+    if code == 0:
+        return ("Trời quang", "sun" if is_day else "moon")
+    if code in (1, 2):
+        return ("Ít mây" if code == 1 else "Có mây nhẹ", "partly")
+    if code == 3:
+        return ("Nhiều mây", "cloud")
+    if code in (45, 48):
+        return ("Có sương mù", "fog")
+    if code in (51, 53, 55, 56, 57):
+        return ("Mưa phùn", "rain")
+    if code in (61, 80):
+        return ("Mưa nhẹ", "rain")
+    if code in (63, 81):
+        return ("Mưa vừa", "rain")
+    if code in (65, 82):
+        return ("Mưa to", "rain")
+    if code in (95, 96, 99):
+        return ("Có dông sét", "storm")
+    return ("Có mây", "cloud")
+
+
+def _fetch_vn_weather_sync(city_raw: str) -> dict[str, Any]:
+    key = (city_raw or "hanoi").strip().lower()
+    if key in VN_CITIES:
+        disp_name, lat, lon = VN_CITIES[key]
+    else:
+        disp_name, lat, lon = ("Hà Nội", 21.0285, 105.8542)
+        try:
+            q = urllib.parse.urlencode({"name": city_raw, "count": 1, "language": "vi", "format": "json"})
+            g = _http_get_json(f"https://geocoding-api.open-meteo.com/v1/search?{q}", timeout=4.0)
+            res = (g.get("results") or [None])[0]
+            if res:
+                disp_name = res.get("name") or city_raw
+                lat = float(res["latitude"])
+                lon = float(res["longitude"])
+        except Exception:
+            pass
+
+    q = urllib.parse.urlencode(
+        {
+            "latitude": f"{lat:.4f}",
+            "longitude": f"{lon:.4f}",
+            "current": "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,is_day",
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+            "timezone": "Asia/Ho_Chi_Minh",
+            "forecast_days": 4,
+        }
+    )
+    data = _http_get_json(f"https://api.open-meteo.com/v1/forecast?{q}", timeout=5.0)
+    cur = data.get("current") or {}
+    daily = data.get("daily") or {}
+    code = int(cur.get("weather_code", 2))
+    is_day = int(cur.get("is_day", 1))
+    desc, icon = _wmo_vi(code, is_day)
+
+    # Vietnam UTC+7 formatted clock
+    vn_ts = time.time() + 7 * 3600
+    gt = time.gmtime(vn_ts)
+    wdays = ["CN", "T2", "T3", "T4", "T5", "T6", "T7"]
+    wday_vn = wdays[(gt.tm_wday + 1) % 7]
+
+    days_t = daily.get("time") or []
+    d_max = daily.get("temperature_2m_max") or []
+    d_min = daily.get("temperature_2m_min") or []
+    d_code = daily.get("weather_code") or []
+    d_rain = daily.get("precipitation_probability_max") or []
+
+    forecast = []
+    for i in range(min(4, len(days_t))):
+        dc, di = _wmo_vi(int(d_code[i]) if i < len(d_code) else 2, 1)
+        dd_str = days_t[i]
+        try:
+            y, mo, da = [int(x) for x in dd_str.split("-")]
+            # Compute weekday
+            import datetime as _dt
+            wd = wdays[(_dt.date(y, mo, da).weekday() + 1) % 7]
+            lbl = "Hôm nay" if i == 0 else f"{wd} {da:02d}/{mo:02d}"
+        except Exception:
+            lbl = dd_str
+        forecast.append(
+            {
+                "day": lbl,
+                "hi": round(float(d_max[i])) if i < len(d_max) else 0,
+                "lo": round(float(d_min[i])) if i < len(d_min) else 0,
+                "rain": int(d_rain[i] or 0) if i < len(d_rain) else 0,
+                "desc": dc,
+                "icon": di,
+            }
+        )
+
+    return {
+        "ok": True,
+        "city": disp_name,
+        "temp": round(float(cur.get("temperature_2m", 25.0)), 1),
+        "feels_like": round(float(cur.get("apparent_temperature", 25.0)), 1),
+        "humidity": int(cur.get("relative_humidity_2m", 70)),
+        "wind_kmh": round(float(cur.get("wind_speed_10m", 5.0)), 1),
+        "code": code,
+        "desc": desc,
+        "icon": icon,
+        "hi": forecast[0]["hi"] if forecast else 28,
+        "lo": forecast[0]["lo"] if forecast else 20,
+        "rain_prob": forecast[0]["rain"] if forecast else 0,
+        "vn_time": f"{gt.tm_hour:02d}:{gt.tm_min:02d}",
+        "vn_date": f"{wday_vn}, {gt.tm_mday:02d}/{gt.tm_mon:02d}/{gt.tm_year}",
+        "vn_epoch": int(time.time()),
+        "forecast": forecast,
+    }
+
+
+async def handle_weather(request: web.Request) -> web.Response:
+    city = request.query.get("city", "hanoi").strip() or "hanoi"
+    ck = city.lower()
+    now = time.time()
+    cached = WEATHER_CACHE.get(ck)
+    if cached and (now - cached[0]) < 600:
+        res = dict(cached[1])
+        vn_ts = now + 7 * 3600
+        gt = time.gmtime(vn_ts)
+        wdays = ["CN", "T2", "T3", "T4", "T5", "T6", "T7"]
+        res["vn_time"] = f"{gt.tm_hour:02d}:{gt.tm_min:02d}"
+        res["vn_date"] = f"{wdays[(gt.tm_wday + 1) % 7]}, {gt.tm_mday:02d}/{gt.tm_mon:02d}/{gt.tm_year}"
+        res["vn_epoch"] = int(now)
+        return web.json_response(res, headers=_cors_headers())
+    try:
+        res = await asyncio.to_thread(_fetch_vn_weather_sync, city)
+        WEATHER_CACHE[ck] = (now, res)
+        return web.json_response(res, headers=_cors_headers())
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=502, headers=_cors_headers())
+
+
+async def _prewarm_popular_songs(_app: web.Application) -> None:
+    """Pre-warm top quick-play songs + Hanoi weather on startup for 0ms instant playback!"""
+    async def _job():
+        await asyncio.sleep(2.0)
+        for q in ("Shape of You", "Lạc Trôi", "Em Của Ngày Hôm Qua", "See Tình", "Faded Alan Walker"):
+            try:
+                p = await _resolve_best_song_async(q)
+                if p:
+                    SEARCH_CACHE[q.lower()] = (time.time(), p)
+                    log.info("Pre-cached song: '%s' -> [%s] %s", q, p["source"], p["title"])
+            except Exception:
+                pass
+        try:
+            WEATHER_CACHE["hanoi"] = (time.time(), await asyncio.to_thread(_fetch_vn_weather_sync, "hanoi"))
+        except Exception:
+            pass
+    asyncio.create_task(_job())
+
+
 def create_app() -> web.Application:
     app = web.Application()
+    app.on_startup.append(_prewarm_popular_songs)
     app.router.add_get("/", handle_health)
     app.router.add_get("/health", handle_health)
     app.router.add_get("/diag", handle_diag)
@@ -708,6 +944,8 @@ def create_app() -> web.Application:
     app.router.add_get("/proxy", handle_proxy)
     app.router.add_get("/play", handle_play)
     app.router.add_get("/apk", handle_apk)
+    app.router.add_get("/weather", handle_weather)
+    app.router.add_route("OPTIONS", "/weather", handle_remote_options)
     app.router.add_get("/remote", handle_remote_ui)
     app.router.add_get("/remote/ws", handle_remote_ws)
     app.router.add_get("/remote/status", handle_remote_status)
