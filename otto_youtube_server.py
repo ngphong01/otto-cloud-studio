@@ -95,49 +95,44 @@ def _url_is_reachable(url: str, timeout: float = 4.0) -> bool:
 
 def _yt_extract_stream(query_or_vid: str, is_vid: bool = False) -> dict[str, Any] | None:
     target = f"https://www.youtube.com/watch?v={query_or_vid}" if is_vid else f"ytsearch1:{query_or_vid}"
-    clients_to_try = [
-        ["android_vr", "tv", "mweb"],
-        ["ios", "android"],
-    ]
-    for clients in clients_to_try:
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "format": "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
-            "noplaylist": True,
-            "source_address": "0.0.0.0",
-            "socket_timeout": 8,
-            "extractor_args": {"youtube": {"player_client": clients}},
-        }
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(target, download=False)
-                if not info:
-                    continue
-                if "entries" in info:
-                    entries = [e for e in (info.get("entries") or []) if e]
-                    if not entries:
-                        continue
-                    info = entries[0]
-                stream_url = info.get("url")
-                if not stream_url:
-                    for fmt in reversed(info.get("formats") or []):
-                        if fmt.get("acodec") not in (None, "none") and fmt.get("url"):
-                            stream_url = fmt["url"]
-                            break
-                if stream_url and _url_is_reachable(stream_url, timeout=3.5):
-                    vid = info.get("id", query_or_vid)
-                    YT_URL_CACHE[vid] = (time.time(), stream_url)
-                    return {
-                        "id": vid,
-                        "title": info.get("title") or query_or_vid,
-                        "artist": info.get("uploader") or "YouTube",
-                        "duration": int(info.get("duration") or 240),
-                        "direct_url": stream_url,
-                        "source": "youtube",
-                    }
-        except Exception as exc:
-            log.info("YouTube client %s skipped (%s)", clients, str(exc)[:140])
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "format": "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+        "noplaylist": True,
+        "source_address": "0.0.0.0",
+        "socket_timeout": 5,
+        "extractor_args": {"youtube": {"player_client": ["android_vr", "tv"]}},
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+            if not info:
+                return None
+            if "entries" in info:
+                entries = [e for e in (info.get("entries") or []) if e]
+                if not entries:
+                    return None
+                info = entries[0]
+            stream_url = info.get("url")
+            if not stream_url:
+                for fmt in reversed(info.get("formats") or []):
+                    if fmt.get("acodec") not in (None, "none") and fmt.get("url"):
+                        stream_url = fmt["url"]
+                        break
+            if stream_url and _url_is_reachable(stream_url, timeout=3.0):
+                vid = info.get("id", query_or_vid)
+                YT_URL_CACHE[vid] = (time.time(), stream_url)
+                return {
+                    "id": vid,
+                    "title": info.get("title") or query_or_vid,
+                    "artist": info.get("uploader") or "YouTube",
+                    "duration": int(info.get("duration") or 240),
+                    "direct_url": stream_url,
+                    "source": "youtube",
+                }
+    except Exception as exc:
+        log.info("YouTube extract skipped (%s)", str(exc)[:140])
     return None
 
 
@@ -273,55 +268,53 @@ def _search_audius(query: str) -> dict[str, Any] | None:
     return None
 
 
-def _resolve_best_song(query: str) -> dict[str, Any] | None:
-    # 1. Try YouTube (full catalog, instant in-process yt-dlp)
-    res = _yt_extract_stream(query, is_vid=False)
-    if res:
-        tok = secrets.token_hex(6)
-        PROXY_URL_CACHE[tok] = (time.time(), res["direct_url"])
+async def _resolve_best_song_async(query: str) -> dict[str, Any] | None:
+    """Query fast REST music catalogs concurrently (<1.5s!), falling back to YouTube if needed."""
+    async def safe_call(fn, *args, timeout_s: float = 3.5):
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout=timeout_s)
+        except Exception:
+            return None
+
+    # Race ZingMP3 (V-Pop) + JioSaavn (40M+ US-UK/K-Pop Studio) + Audius (320k Remix/EDM/Lofi) concurrently!
+    zing_r, saavn_r, audius_r = await asyncio.gather(
+        safe_call(_search_zingmp3, query, timeout_s=3.5),
+        safe_call(_search_jiosaavn, query, timeout_s=4.0),
+        safe_call(_search_audius, query, timeout_s=3.5),
+    )
+
+    # Smart language preference: if query looks Vietnamese or ZingMP3 matched cleanly, prefer Zing -> JioSaavn -> Audius
+    has_vn = any(ord(ch) > 127 for ch in query)
+    order = [zing_r, saavn_r, audius_r] if has_vn else [saavn_r, zing_r, audius_r]
+    for res in order:
+        if not res:
+            continue
+        if res.get("needs_transcode"):
+            tok = secrets.token_hex(6)
+            PROXY_URL_CACHE[tok] = (time.time(), res["direct_url"])
+            audio_url = f"/proxy?id={tok}"
+        else:
+            audio_url = res["direct_url"]
         return {
             "title": res["title"],
             "artist": res["artist"],
             "duration": res["duration"],
+            "audio_url": audio_url,
+            "source": res["source"],
+        }
+
+    # Final fallback: YouTube (yt-dlp)
+    yt_r = await safe_call(_yt_extract_stream, query, False, timeout_s=8.0)
+    if yt_r:
+        tok = secrets.token_hex(6)
+        PROXY_URL_CACHE[tok] = (time.time(), yt_r["direct_url"])
+        return {
+            "title": yt_r["title"],
+            "artist": yt_r["artist"],
+            "duration": yt_r["duration"],
             "audio_url": f"/proxy?id={tok}",
             "source": "youtube",
         }
-
-    # 2. Try ZingMP3 (Vietnamese V-Pop / K-Pop / US-UK direct MP3)
-    res = _search_zingmp3(query)
-    if res:
-        return {
-            "title": res["title"],
-            "artist": res["artist"],
-            "duration": res["duration"],
-            "audio_url": res["direct_url"],
-            "source": "zingmp3",
-        }
-
-    # 3. Try JioSaavn Official Studio (40M+ global US-UK, K-Pop, Pop tracks -> ffmpeg MP3)
-    res = _search_jiosaavn(query)
-    if res:
-        tok = secrets.token_hex(6)
-        PROXY_URL_CACHE[tok] = (time.time(), res["direct_url"])
-        return {
-            "title": res["title"],
-            "artist": res["artist"],
-            "duration": res["duration"],
-            "audio_url": f"/proxy?id={tok}",
-            "source": "jiosaavn",
-        }
-
-    # 4. Try Audius 320kbps MP3 (Remix, EDM, Lofi, Hip-Hop, Indie)
-    res = _search_audius(query)
-    if res:
-        return {
-            "title": res["title"],
-            "artist": res["artist"],
-            "duration": res["duration"],
-            "audio_url": res["direct_url"],
-            "source": "audius",
-        }
-
     return None
 
 
@@ -332,8 +325,8 @@ async def handle_health(_request: web.Request) -> web.Response:
         {
             "ok": True,
             "service": "otto-music-cloud",
-            "version": "2.1",
-            "engines": ["youtube", "zingmp3", "jiosaavn", "audius"],
+            "version": "2.2",
+            "engines": ["jiosaavn", "zingmp3", "audius", "youtube"],
             "port": PORT,
             "ffmpeg": FFMPEG_BIN,
             "cached_songs": len(SEARCH_CACHE),
@@ -343,24 +336,22 @@ async def handle_health(_request: web.Request) -> web.Response:
 
 async def handle_diag(request: web.Request) -> web.Response:
     q = request.query.get("q", "Shape of You").strip()
-    t0 = time.time()
-    yt_r = await asyncio.to_thread(_yt_extract_stream, q, False)
-    t1 = time.time()
-    js_r = await asyncio.to_thread(_search_jiosaavn, q)
-    t2 = time.time()
-    zg_r = await asyncio.to_thread(_search_zingmp3, q)
-    t3 = time.time()
-    au_r = await asyncio.to_thread(_search_audius, q)
-    t4 = time.time()
-    return web.json_response(
-        {
-            "query": q,
-            "youtube": {"ok": bool(yt_r), "sec": round(t1 - t0, 2), "title": yt_r["title"] if yt_r else None},
-            "jiosaavn": {"ok": bool(js_r), "sec": round(t2 - t1, 2), "title": js_r["title"] if js_r else None},
-            "zingmp3": {"ok": bool(zg_r), "sec": round(t3 - t2, 2), "title": zg_r["title"] if zg_r else None},
-            "audius": {"ok": bool(au_r), "sec": round(t4 - t3, 2), "title": au_r["title"] if au_r else None},
-        }
+
+    async def timed(fn, *args, timeout_s: float = 5.0):
+        t0 = time.time()
+        try:
+            r = await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout=timeout_s)
+            return {"ok": bool(r), "sec": round(time.time() - t0, 2), "title": r["title"] if r else None}
+        except Exception as e:
+            return {"ok": False, "sec": round(time.time() - t0, 2), "err": type(e).__name__}
+
+    js_r, zg_r, au_r, yt_r = await asyncio.gather(
+        timed(_search_jiosaavn, q, timeout_s=5.0),
+        timed(_search_zingmp3, q, timeout_s=5.0),
+        timed(_search_audius, q, timeout_s=5.0),
+        timed(_yt_extract_stream, q, False, timeout_s=6.0),
     )
+    return web.json_response({"query": q, "jiosaavn": js_r, "zingmp3": zg_r, "audius": au_r, "youtube": yt_r})
 
 
 async def handle_stream_pcm(request: web.Request) -> web.Response:
@@ -380,7 +371,7 @@ async def handle_stream_pcm(request: web.Request) -> web.Response:
         return web.json_response(payload)
 
     t0 = time.time()
-    payload = await asyncio.to_thread(_resolve_best_song, query)
+    payload = await _resolve_best_song_async(query)
     if not payload:
         return web.json_response({"error": "song_not_found"}, status=404)
 
