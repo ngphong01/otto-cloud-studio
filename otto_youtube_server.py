@@ -955,6 +955,8 @@ BRAIN_PENDING: dict[str, asyncio.Future] = {}
 BRAIN_CMD_SEQ = 0
 PC_MUSIC_PINGS: dict[str, float] = {}
 REMOTE_LOCKS: dict[str, dict[str, Any]] = {}
+LAST_CHAT_CMD_TS: dict[str, float] = {}
+LAST_CHAT_CMD_ACTION: dict[str, str] = {}
 WALKIE_CLIPS: dict[str, tuple[float, bytes]] = {}
 WALKIE_INBOX: dict[str, list[dict[str, Any]]] = {}
 WALKIE_CLIP_TTL_SEC = 600.0
@@ -1033,6 +1035,28 @@ async def _send_robot_ws_fire(key: str, path: str, body: dict[str, Any]) -> bool
     ws = entry.get("ws") if entry else None
     if ws is None or ws.closed:
         return False
+    if path == "/api/chat":
+        chat_act = str((body or {}).get("action", "toggle")).lower().strip() if isinstance(body, dict) else "toggle"
+        cur_mic = _current_mic_state(key)
+        now_ts = time.time()
+        if chat_act == "open" and cur_mic in ("connecting", "listening", "thinking", "speaking"):
+            return web.json_response(
+                {"ok": True, "delivered": False, "already_open": True, "mic_state": cur_mic},
+                headers=_cors_headers(),
+            )
+        if chat_act == "close" and cur_mic == "idle":
+            return web.json_response(
+                {"ok": True, "delivered": False, "already_closed": True, "mic_state": "idle"},
+                headers=_cors_headers(),
+            )
+        if (now_ts - LAST_CHAT_CMD_TS.get(key, 0.0)) < 3.0:
+            return web.json_response(
+                {"ok": True, "delivered": False, "debounced": True, "mic_state": cur_mic},
+                headers=_cors_headers(),
+            )
+        LAST_CHAT_CMD_TS[key] = now_ts
+        LAST_CHAT_CMD_ACTION[key] = chat_act
+
     REMOTE_CMD_SEQ += 1
     cid = f"w{REMOTE_CMD_SEQ}"
     try:
@@ -1111,6 +1135,28 @@ def _init_embedded_brain() -> Any:
     except Exception as exc:
         log.warning("Could not load embedded otto_brain_server.py: %s", exc)
         return None
+
+
+def _current_mic_state(key: str) -> str:
+    now = time.time()
+    if EMBEDDED_BRAIN is not None:
+        ms = getattr(EMBEDDED_BRAIN, "MIC_STATE", None)
+        if isinstance(ms, dict):
+            st = str(ms.get("state", "idle"))
+            upd = float(ms.get("updated_at", 0.0))
+            if st == "connecting" and (now - upd) > 12.0:
+                st = "idle"
+            if st != "idle":
+                return st
+    bentry = REMOTE_BRAINS.get(key)
+    if bentry and bentry.get("ws") and not bentry["ws"].closed and (now - bentry.get("last_seen", 0)) < 90:
+        bst = str(bentry.get("mic_state", "idle"))
+        if bst != "idle":
+            return bst
+    # Report brief "connecting" right after /api/chat open so Android knows command is in flight
+    if LAST_CHAT_CMD_ACTION.get(key) in ("open", "toggle") and (now - LAST_CHAT_CMD_TS.get(key, 0.0)) < 4.0:
+        return "connecting"
+    return "idle"
 
 
 def _get_active_lock(key: str) -> dict[str, Any] | None:
@@ -1239,6 +1285,7 @@ async def handle_remote_status(request: web.Request) -> web.Response:
             "brain_mode": brain_mode,
             "brain_voice": brain_voice,
             "pc_music_online": pc_music_online,
+            "mic_state": _current_mic_state(key),
             "walkie_inbox_count": len(WALKIE_INBOX.get(key, [])),
             "lock": _serialize_lock(key),
             "status": entry.get("status", {}) if entry else {},
@@ -1356,6 +1403,8 @@ async def handle_remote_brain_ws(request: web.Request) -> web.WebSocketResponse:
                         entry["current"] = data["current"]
                     if isinstance(data.get("presets"), list):
                         entry["presets"] = data["presets"]
+                    if isinstance(data.get("mic_state"), str):
+                        entry["mic_state"] = data["mic_state"]
                 elif mtype == "ack":
                     cid = str(data.get("id", ""))
                     fut = BRAIN_PENDING.pop(cid, None)
@@ -1501,6 +1550,28 @@ async def handle_remote_cmd(request: web.Request) -> web.Response:
             status=423,
             headers=_cors_headers(),
         )
+
+    if path == "/api/chat":
+        chat_act = str((body or {}).get("action", "toggle")).lower().strip() if isinstance(body, dict) else "toggle"
+        cur_mic = _current_mic_state(key)
+        now_ts = time.time()
+        if chat_act == "open" and cur_mic in ("connecting", "listening", "thinking", "speaking"):
+            return web.json_response(
+                {"ok": True, "delivered": False, "already_open": True, "mic_state": cur_mic},
+                headers=_cors_headers(),
+            )
+        if chat_act == "close" and cur_mic == "idle":
+            return web.json_response(
+                {"ok": True, "delivered": False, "already_closed": True, "mic_state": "idle"},
+                headers=_cors_headers(),
+            )
+        if (now_ts - LAST_CHAT_CMD_TS.get(key, 0.0)) < 3.0:
+            return web.json_response(
+                {"ok": True, "delivered": False, "debounced": True, "mic_state": cur_mic},
+                headers=_cors_headers(),
+            )
+        LAST_CHAT_CMD_TS[key] = now_ts
+        LAST_CHAT_CMD_ACTION[key] = chat_act
 
     REMOTE_CMD_SEQ += 1
     cid = f"c{REMOTE_CMD_SEQ}"

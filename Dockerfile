@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir aiohttp "yt-dlp[default]" numpy edge-tts
 
 COPY otto_youtube_server.py /app/otto_youtube_server.py
 COPY otto_brain_server.py /app/otto_brain_server.py
+COPY OttoStudio.apk /app/OttoStudio.apk
 
 ENV OTTO_MUSIC_HOST=0.0.0.0
 ENV OTTO_MUSIC_PORT=7860

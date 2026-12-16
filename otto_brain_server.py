@@ -1135,6 +1135,8 @@ async def handle_health(request: web.Request) -> web.Response:
             "tts_provider": cfg["tts_provider"],
             "edge_voice_vi": cfg.get("edge_voice_vi", "vi-VN-HoaiMyNeural"),
             "gemini_tts_voice": cfg["gemini_tts_voice"],
+            "mic_state": MIC_STATE["state"],
+            "mic_updated_at": round(MIC_STATE["updated_at"], 2),
         },
         headers=_brain_cors(),
     )
@@ -1142,6 +1144,21 @@ async def handle_health(request: web.Request) -> web.Response:
 
 ACTIVE_VOICE_PREVIEW_CB: Any = None
 ACTIVE_BRAIN_RELAY_WS: Any = None
+MIC_STATE: dict[str, Any] = {"state": "idle", "session_id": "", "updated_at": 0.0}
+
+
+def _set_mic_state(state: str, session_id: str = "", force: bool = False) -> None:
+    if not force and state == "idle" and session_id and MIC_STATE["session_id"] not in ("", session_id):
+        return
+    changed = (MIC_STATE["state"] != state) or (session_id and MIC_STATE["session_id"] != session_id)
+    MIC_STATE["state"] = state
+    MIC_STATE["session_id"] = "" if state == "idle" else (session_id or MIC_STATE["session_id"])
+    MIC_STATE["updated_at"] = time.time()
+    if changed and not EMBEDDED_IN_CLOUD and ACTIVE_BRAIN_RELAY_WS is not None and not ACTIVE_BRAIN_RELAY_WS.closed:
+        try:
+            asyncio.get_running_loop().create_task(_push_brain_status_to_cloud())
+        except RuntimeError:
+            pass
 
 
 def _brain_cors() -> dict[str, str]:
@@ -1167,6 +1184,8 @@ def _build_public_brain_status() -> dict[str, Any]:
     return {
         "type": "brain_status",
         "current": cur,
+        "mic_state": MIC_STATE["state"],
+        "mic_updated_at": round(MIC_STATE["updated_at"], 2),
         "presets": [
             {"id": k, "label": VOICE_PRESETS[k]["label"], "provider": VOICE_PRESETS[k]["tts_provider"]}
             for k in PUBLIC_VOICE_KEYS
@@ -1445,6 +1464,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         cfg_now = load_config()
         greet = "Chào anh Phong, em Otto lên sóng rồi đây! Anh cứ nói thẳng luôn không cần bấm nút nhé!"
         log.info("Hands-free boot auto-greeting -> '%s'", greet)
+        _set_mic_state("speaking", session_id)
         await send_json({"type": "llm", "emotion": "happy", "text": greet})
         opus_frames = await synthesize_speech_opus(http_session, cfg_now, greet, "vi")
         if abort_event.is_set() or ws.closed:
@@ -1466,6 +1486,8 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             silence_frames = 0
             idle_frames = 0
             listening = True
+            _set_mic_state("listening", session_id)
+            await send_json({"type": "llm", "emotion": "happy", "text": "Đang nghe..."})
 
     async def preview_voice_sample(sample_text: str) -> None:
         nonlocal listening, pcm_chunks, speech_detected, speech_frames, silence_frames, idle_frames
@@ -1506,6 +1528,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         abort_event.clear()
         cfg_now = load_config()
         t0 = time.time()
+        _set_mic_state("thinking", session_id)
         await send_json({"type": "llm", "emotion": "thinking", "text": "..."})
 
         # Downsample 16kHz -> 8kHz (half upload bytes -> instant Gemini audio decode!)
@@ -1576,6 +1599,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                 if not tts_started:
                     tts_started = True
                     ttfa_sec = time.time() - t0
+                    _set_mic_state("speaking", session_id)
                     await send_json({"type": "tts", "state": "start"})
                 if clause:
                     await send_json({"type": "tts", "state": "sentence_start", "text": clause})
@@ -1615,6 +1639,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             silence_frames = 0
             idle_frames = 0
             listening = True
+            _set_mic_state("listening", session_id)
             return
 
         if tts_started:
@@ -1692,6 +1717,8 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             silence_frames = 0
             idle_frames = 0
             listening = True
+            _set_mic_state("listening", session_id)
+            await send_json({"type": "llm", "emotion": "happy", "text": "Đang nghe..."})
 
     def flush_and_respond() -> None:
         nonlocal pcm_chunks, speech_detected, speech_frames, silence_frames, idle_frames, active_reply_task
@@ -1719,6 +1746,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                     continue
                 mtype = data.get("type")
                 if mtype == "hello":
+                    _set_mic_state("connecting", session_id)
                     await send_json(
                         {
                             "type": "hello",
@@ -1746,10 +1774,14 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                             active_reply_task = asyncio.create_task(send_boot_greeting())
                         else:
                             listening = True
+                            _set_mic_state("listening", session_id)
+                            await send_json({"type": "llm", "emotion": "happy", "text": "Đang nghe — nói đi anh!"})
                     elif state == "stop":
                         listening = False
                         if speech_detected:
                             flush_and_respond()
+                        else:
+                            _set_mic_state("idle", session_id)
                     elif state == "detect":
                         log.info("Wake word detected: %s", data.get("text", ""))
                 elif mtype == "abort":
@@ -1800,6 +1832,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             elif msg.type == web.WSMsgType.ERROR:
                 log.warning("WebSocket error: %s", ws.exception())
     finally:
+        _set_mic_state("idle", session_id)
         if ACTIVE_VOICE_PREVIEW_CB is preview_voice_sample:
             ACTIVE_VOICE_PREVIEW_CB = None
         abort_event.set()
