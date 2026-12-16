@@ -27,6 +27,7 @@ import os
 import re
 import secrets
 import shutil
+import tempfile
 import time
 import unicodedata
 import urllib.parse
@@ -48,6 +49,7 @@ PORT = int(os.environ.get("PORT", os.environ.get("OTTO_MUSIC_PORT", "5005")))
 SEARCH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 PROXY_URL_CACHE: dict[str, tuple[float, str, dict[str, str]]] = {}
 YT_URL_CACHE: dict[str, tuple[float, str, dict[str, str]]] = {}
+LOCAL_MEDIA_CACHE: dict[str, tuple[float, str]] = {}
 SEARCH_TTL_SEC = 900
 URL_TTL_SEC = 1800
 
@@ -614,6 +616,90 @@ STUDIO_EQ_FILTER = (
 )
 
 
+def _download_googlevideo_cached(
+    cache_key: str,
+    media_url: str,
+    extra_headers: dict[str, str] | None = None,
+) -> str | None:
+    """Download YouTube googlevideo stream via Python Range HTTP (0.08s/256KB, bypasses ffmpeg 403!) into local temp cache."""
+    now = time.time()
+    cached = LOCAL_MEDIA_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < URL_TTL_SEC and os.path.isfile(cached[1]) and os.path.getsize(cached[1]) > 4096:
+        return cached[1]
+
+    # Evict old cached files (keep max 12 files)
+    if len(LOCAL_MEDIA_CACHE) >= 12:
+        oldest_k = min(LOCAL_MEDIA_CACHE, key=lambda k: LOCAL_MEDIA_CACHE[k][0])
+        _, old_p = LOCAL_MEDIA_CACHE.pop(oldest_k, (0.0, ""))
+        try:
+            if old_p and os.path.isfile(old_p):
+                os.remove(old_p)
+        except OSError:
+            pass
+
+    safe_k = re.sub(r"[^a-zA-Z0-9_-]", "_", cache_key)[:32]
+    out_path = os.path.join(tempfile.gettempdir(), f"otto_yt_{safe_k}.audio")
+    tmp_path = out_path + ".part"
+    hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    if extra_headers:
+        hdr.update(extra_headers)
+    try:
+        t0 = time.time()
+        # Fetch in 2MB Range chunks (YouTube serves Range requests at 100x speed!)
+        offset = 0
+        total_len = None
+        chunk_span = 2 * 1024 * 1024
+        with open(tmp_path, "wb") as fout:
+            while True:
+                h = dict(hdr)
+                end_b = offset + chunk_span - 1
+                if total_len is not None:
+                    end_b = min(end_b, total_len - 1)
+                h["Range"] = f"bytes={offset}-{end_b}"
+                req = urllib.request.Request(media_url, headers=h)
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    cr = r.headers.get("Content-Range", "")
+                    if "/" in cr:
+                        try:
+                            total_len = int(cr.rsplit("/", 1)[1])
+                        except ValueError:
+                            pass
+                    got = 0
+                    while True:
+                        buf = r.read(65536)
+                        if not buf:
+                            break
+                        fout.write(buf)
+                        got += len(buf)
+                    offset += got
+                    if got == 0:
+                        break
+                    if total_len is not None and offset >= total_len:
+                        break
+                    if r.status == 200:
+                        break
+                    if offset >= 24 * 1024 * 1024:  # safety cap 24MB (~25 min audio)
+                        break
+        if os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 4096:
+            os.replace(tmp_path, out_path)
+            LOCAL_MEDIA_CACHE[cache_key] = (time.time(), out_path)
+            log.info(
+                "Cached YouTube audio [%s]: %.1f KB in %.2fs",
+                cache_key,
+                os.path.getsize(out_path) / 1024.0,
+                time.time() - t0,
+            )
+            return out_path
+    except Exception as exc:
+        log.warning("YouTube Range cache failed [%s]: %s", cache_key, str(exc)[:140])
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+    return None
+
+
 async def _stream_ffmpeg_mp3(
     request: web.Request,
     media_url: str,
@@ -621,9 +707,17 @@ async def _stream_ffmpeg_mp3(
     start_sec: int = 0,
     extra_headers: dict[str, str] | None = None,
 ) -> web.StreamResponse:
+    input_src = media_url
+    is_local_file = False
+    if "googlevideo.com" in media_url:
+        local_p = await asyncio.to_thread(_download_googlevideo_cached, label, media_url, extra_headers)
+        if local_p:
+            input_src = local_p
+            is_local_file = True
+
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
     hdr_lines: list[str] = []
-    if extra_headers:
+    if extra_headers and not is_local_file:
         for k, v in extra_headers.items():
             kl = k.lower()
             if kl == "user-agent":
@@ -636,30 +730,33 @@ async def _stream_ffmpeg_mp3(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-probesize",
-        "65536",
-        "-analyzeduration",
-        "400000",
-        "-fflags",
-        "nobuffer",
-        "-user_agent",
-        ua,
     ]
-    if hdr_lines:
-        ffmpeg_cmd += ["-headers", "\r\n".join(hdr_lines) + "\r\n"]
-    ffmpeg_cmd += [
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_delay_max",
-        "2",
-    ]
+    if not is_local_file:
+        ffmpeg_cmd += [
+            "-probesize",
+            "65536",
+            "-analyzeduration",
+            "400000",
+            "-fflags",
+            "nobuffer",
+            "-user_agent",
+            ua,
+        ]
+        if hdr_lines:
+            ffmpeg_cmd += ["-headers", "\r\n".join(hdr_lines) + "\r\n"]
+        ffmpeg_cmd += [
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "2",
+        ]
     if start_sec > 0:
         ffmpeg_cmd += ["-ss", str(start_sec)]
     ffmpeg_cmd += [
         "-i",
-        media_url,
+        input_src,
         "-vn",
         "-af",
         STUDIO_EQ_FILTER,
