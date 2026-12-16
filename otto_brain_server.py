@@ -554,12 +554,57 @@ STREAM_SYS_PROMPT = (
     "[emo=happy lang=vi]\n"
     "Các khóa tùy chọn chỉ thêm vào thẻ khi người nói yêu cầu: "
     "act=hiphop|robot_pop|salsa|disco|party|headbang|victory|spin_groove|moonwalk|swing|wave|greeting|shy|sit|hands_up|stop|home, "
-    "music=<tên_bài_hoặc___stop__>, vol=<0..100|+15|-15>, dance=on|off, voice=turbo|nam|cute|puck|charon|aoede|kore|zephyr, "
+    "music=<tên_bài_hoặc_stop>, vol=<0..100|+15|-15>, dance=on|off, voice=turbo|nam|cute|puck|charon|aoede|kore|zephyr, "
     "alarm=<HH:MM|off|stop|test|preview>, tone=<radar|morning|bell|cyber|siren>, "
     "walkie=dad wmsg=<tóm_tắt_lời_nhắn> (khi bé hoặc người nhà bảo nhắn cho bố / gửi tin cho bố / bảo bố Phong), "
     "end=1 (khi bảo nghe nhạc tiếp/tắt mic/tạm biệt).\n"
+    "QUAN TRỌNG: Khi người nói bảo tắt nhạc / dừng nhạc / dừng phát nhạc / ngừng hát / dừng lại / tắt đi -> "
+    "LUÔN ghi chính xác: [emo=neutral lang=vi act=stop music=__stop__]\n"
     "Giá trị emo hợp lệ: neutral,happy,laughing,loving,sad,crying,angry,furious,sulk,dead,smug,scared,pleading,cool,winking,surprised,thinking,sleepy,confused,confident."
 )
+
+
+MUSIC_STOP_TOKENS = {
+    "__stop__", "stop", "off", "none", "pause", "mute", "cancel", "end", "quiet",
+    "stop_music", "stop music", "tat", "tắt", "dung", "dừng", "ngung", "ngừng",
+    "tat nhac", "tắt nhạc", "dung nhac", "dừng nhạc", "dừng phát nhạc", "tắt phát nhạc",
+}
+
+
+def normalize_music_cmd(val: str) -> str:
+    cleaned = val.strip().strip('"').strip("'")
+    if not cleaned:
+        return ""
+    low = cleaned.lower().strip("_ ").strip()
+    if cleaned.lower() in MUSIC_STOP_TOKENS or low in MUSIC_STOP_TOKENS:
+        return "__stop__"
+    return cleaned
+
+
+def infer_stop_music_intent(meta: dict[str, Any], reply_text: str) -> None:
+    """Safety net: if Gemini confirmed stopping music or issued act=stop while acknowledging music stop, enforce __stop__."""
+    if meta.get("music") == "__stop__":
+        if not meta.get("action"):
+            meta["action"] = "stop"
+        return
+    if meta.get("music"):
+        return
+    low = (reply_text or "").lower()
+    stop_phrases = (
+        "tắt nhạc", "dừng nhạc", "dừng phát nhạc", "ngừng phát nhạc", "ngừng nhạc",
+        "tắt phát nhạc", "đã dừng phát", "đã tắt bài", "stop music", "stopped the music",
+        "turned off the music", "paused the music",
+    )
+    if any(p in low for p in stop_phrases):
+        meta["music"] = "__stop__"
+        meta["action"] = "stop"
+    elif meta.get("action") == "stop":
+        # If robot is currently playing/paused music and user said "dừng lại", stop music too!
+        st = CLOUD_STATUS_HOOK() if CLOUD_STATUS_HOOK is not None else None
+        if isinstance(st, dict):
+            mu = st.get("music") or {}
+            if mu.get("playing") or mu.get("paused") or st.get("music_paused"):
+                meta["music"] = "__stop__"
 
 
 def parse_stream_meta(header_line: str) -> dict[str, Any]:
@@ -605,7 +650,7 @@ def parse_stream_meta(header_line: str) -> dict[str, Any]:
             if av_s in VALID_ACTIONS:
                 meta["action"] = av_s
         elif k == "music":
-            meta["music"] = val
+            meta["music"] = normalize_music_cmd(val)
         elif k == "vol":
             try:
                 if val.startswith("+") or val.startswith("-"):
@@ -1362,6 +1407,8 @@ async def trigger_robot_studio(
             )
         if music == "__stop__":
             await _post_robot_api(session, robot_ip, "/api/music", {"action": "stop"}, timeout_s=4.0)
+            await _post_robot_api(session, robot_ip, "/api/soul", {"display_mode": 0}, timeout_s=3.0)
+            await _post_robot_api(session, robot_ip, "/api/emotion", {"emotion": "neutral"}, timeout_s=3.0)
         elif music:
             await _post_robot_api(session, robot_ip, "/api/music", {"action": "play", "song": music}, timeout_s=6.0)
         alm_str = (alarm or "").lower().strip()
@@ -1435,6 +1482,7 @@ async def process_remote_audio_turn(
         return {"ok": False, "error": "no_speech", "reply_text": "", "pcm24": b""}
 
     cfg_now = load_config()
+    infer_stop_music_intent(meta, full_reply)
     eff_action = meta.get("action", "")
     if not eff_action and meta.get("emotion") in EMOTION_AUTO_ACTION and not meta.get("music"):
         eff_action = EMOTION_AUTO_ACTION[meta["emotion"]]
@@ -1716,6 +1764,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         if tts_started:
             await send_json({"type": "tts", "state": "stop"})
 
+        infer_stop_music_intent(meta, full_reply)
         eff_action = meta.get("action", "")
         if not eff_action and meta.get("emotion") in EMOTION_AUTO_ACTION and not meta.get("music"):
             eff_action = EMOTION_AUTO_ACTION[meta["emotion"]]

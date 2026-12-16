@@ -2398,33 +2398,44 @@ async def handle_remote_ai_voice(request: web.Request) -> web.Response:
 
     delivered = False
     music_cmd = str(ai_res.get("music", "") or "")
+    act_cmd = str(ai_res.get("action", "") or "")
+    is_stop_cmd = (music_cmd == "__stop__") or (act_cmd == "stop")
     has_robot = bool(REMOTE_ROBOTS.get(key) and REMOTE_ROBOTS[key].get("ws") and not REMOTE_ROBOTS[key]["ws"].closed)
     if has_robot:
-        await _send_robot_ws_fire(key, "/api/emotion", {"emotion": ai_res.get("emotion", "happy")})
-        await EMBEDDED_BRAIN.trigger_robot_studio(
-            http_sess,
-            "",
-            ai_res.get("action", ""),
-            music_cmd,
-            int(ai_res.get("volume", -1)),
-            int(ai_res.get("volume_delta", 0)),
-            ai_res.get("auto_dance", ""),
-            ai_res.get("alarm", ""),
-            ai_res.get("alarm_tone", ""),
-        )
-        # Play Otto's spoken AI reply on Otto's speaker (unless user explicitly asked Otto to play a music track)
-        if play_on_otto and reply_clip_url and (not music_cmd or music_cmd == "__stop__"):
-            delivered = await _send_robot_ws_fire(key, "/api/music", {"action": "play", "song": reply_clip_url})
+        if is_stop_cmd:
+            # Stop ALL media & dancing cleanly and return Otto LCD straight to Home (Mặt EMO)!
+            # CRITICAL: NEVER re-open /api/music play after a stop command!
+            await _send_robot_ws_fire(key, "/api/action", {"action": "stop"})
+            delivered = await _send_robot_ws_fire(key, "/api/music", {"action": "stop"})
+            await _send_robot_ws_fire(key, "/api/soul", {"display_mode": 0})
+            await _send_robot_ws_fire(key, "/api/emotion", {"emotion": "neutral"})
         else:
-            delivered = True
+            await _send_robot_ws_fire(key, "/api/emotion", {"emotion": ai_res.get("emotion", "happy")})
+            await EMBEDDED_BRAIN.trigger_robot_studio(
+                http_sess,
+                "",
+                act_cmd,
+                music_cmd,
+                int(ai_res.get("volume", -1)),
+                int(ai_res.get("volume_delta", 0)),
+                ai_res.get("auto_dance", ""),
+                ai_res.get("alarm", ""),
+                ai_res.get("alarm_tone", ""),
+            )
+            # Play Otto's spoken AI reply on Otto's speaker (unless user explicitly asked Otto to play a music track)
+            if play_on_otto and reply_clip_url and not music_cmd:
+                delivered = await _send_robot_ws_fire(key, "/api/music", {"action": "play", "song": reply_clip_url})
+            else:
+                delivered = True
 
     return web.json_response(
         {
             "ok": True,
             "reply_text": ai_res.get("reply_text", ""),
-            "emotion": ai_res.get("emotion", "happy"),
-            "action": ai_res.get("action", ""),
-            "music": music_cmd,
+            "emotion": "neutral" if is_stop_cmd else ai_res.get("emotion", "happy"),
+            "action": "stop" if is_stop_cmd else act_cmd,
+            "music": "__stop__" if is_stop_cmd else music_cmd,
+            "go_home": is_stop_cmd,
             "voice": ai_res.get("voice", ""),
             "delivered": delivered,
             "reply_clip_url": reply_clip_url,
