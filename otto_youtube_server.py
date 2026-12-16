@@ -19,9 +19,11 @@ Fast, resilient Xiaozhi-compatible HTTP MP3 music server for Otto ESP32-S3 Robot
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import http.client
+import importlib.util
 import json
 import logging
 import os
@@ -30,6 +32,8 @@ import secrets
 import shutil
 import socket
 import ssl
+import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
@@ -572,15 +576,25 @@ async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[s
 # ---------- HTTP Handlers ----------
 
 async def handle_health(_request: web.Request) -> web.Response:
+    brain_key_ok = False
+    if EMBEDDED_BRAIN is not None:
+        try:
+            k = str(EMBEDDED_BRAIN.load_config().get("gemini_api_key", "")).strip()
+            brain_key_ok = bool(k) and "FakeKey" not in k
+        except Exception:
+            brain_key_ok = False
     return web.json_response(
         {
             "ok": True,
             "service": "otto-music-cloud",
-            "version": "3.0",
+            "version": "3.2",
             "engines": ["jiosaavn", "zingmp3", "audius", "youtube"],
             "port": PORT,
             "ffmpeg": FFMPEG_BIN,
             "cached_songs": len(SEARCH_CACHE),
+            "embedded_brain": EMBEDDED_BRAIN is not None,
+            "brain_key_configured": brain_key_ok,
+            "walkie_clips": len(WALKIE_CLIPS),
         },
         headers=_cors_headers(),
     )
@@ -941,6 +955,162 @@ BRAIN_PENDING: dict[str, asyncio.Future] = {}
 BRAIN_CMD_SEQ = 0
 PC_MUSIC_PINGS: dict[str, float] = {}
 REMOTE_LOCKS: dict[str, dict[str, Any]] = {}
+WALKIE_CLIPS: dict[str, tuple[float, bytes]] = {}
+WALKIE_INBOX: dict[str, list[dict[str, Any]]] = {}
+WALKIE_CLIP_TTL_SEC = 600.0
+EMBEDDED_BRAIN: Any = None
+
+
+def _public_base_url(request: web.Request) -> str:
+    fwd = (request.headers.get("X-Forwarded-Proto") or "").lower().strip()
+    is_https = (fwd == "https") or (request.scheme == "https") or bool(os.environ.get("RENDER"))
+    scheme = "https" if is_https else "http"
+    host = request.headers.get("Host") or f"127.0.0.1:{PORT}"
+    return f"{scheme}://{host}"
+
+
+def _transcode_to_walkie_mp3(raw_audio: bytes) -> bytes | None:
+    """Transcode any recorded audio (M4A/MP4/WAV/OGG/WebM/MP3) to crystal-clear 44.1kHz mono MP3.
+
+    Writes input to a temp file so seekable containers (Android MediaRecorder M4A with trailing moov atom)
+    always decode reliably, and appends 350ms trailing silence so ESP32 never clips the final syllable.
+    """
+    if not raw_audio or len(raw_audio) < 64:
+        return None
+    flt = (
+        "highpass=f=120,"
+        "equalizer=f=2200:t=q:w=1.1:g=2.5,"
+        "acompressor=threshold=-16dB:ratio=3.0:attack=5:release=100:makeup=2.2,"
+        "alimiter=limit=0.92,"
+        "apad=pad_dur=0.35"
+    )
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(prefix="otto_wk_", suffix=".bin", delete=False) as tf:
+            tf.write(raw_audio)
+            tmp_path = tf.name
+        proc = subprocess.run(
+            [
+                FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
+                "-i", tmp_path,
+                "-vn", "-af", flt,
+                "-ar", "44100", "-ac", "1", "-b:a", "128k",
+                "-f", "mp3", "pipe:1",
+            ],
+            capture_output=True,
+            timeout=15.0,
+        )
+        if proc.returncode == 0 and proc.stdout and len(proc.stdout) > 256:
+            return proc.stdout
+        log.warning("Walkie ffmpeg transcode failed rc=%d err=%s", proc.returncode, proc.stderr.decode("utf-8", "ignore")[:180])
+    except Exception as exc:
+        log.warning("Walkie ffmpeg error: %s", exc)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return None
+
+
+def _store_walkie_clip(mp3_bytes: bytes) -> str:
+    now = time.time()
+    for k in list(WALKIE_CLIPS.keys()):
+        if (now - WALKIE_CLIPS[k][0]) > WALKIE_CLIP_TTL_SEC:
+            WALKIE_CLIPS.pop(k, None)
+    while len(WALKIE_CLIPS) >= 24:
+        oldest = min(WALKIE_CLIPS, key=lambda k: WALKIE_CLIPS[k][0])
+        WALKIE_CLIPS.pop(oldest, None)
+    cid = secrets.token_hex(6)
+    WALKIE_CLIPS[cid] = (now, mp3_bytes)
+    return cid
+
+
+async def _send_robot_ws_fire(key: str, path: str, body: dict[str, Any]) -> bool:
+    global REMOTE_CMD_SEQ
+    entry = REMOTE_ROBOTS.get(key)
+    ws = entry.get("ws") if entry else None
+    if ws is None or ws.closed:
+        return False
+    REMOTE_CMD_SEQ += 1
+    cid = f"w{REMOTE_CMD_SEQ}"
+    try:
+        await ws.send_str(json.dumps({"type": "cmd", "id": cid, "path": path, "body": body}, ensure_ascii=False))
+        return True
+    except Exception as exc:
+        log.warning("WS fire (%s) failed: %s", path, exc)
+        return False
+
+
+def _embedded_brain_ready() -> bool:
+    if EMBEDDED_BRAIN is None:
+        return False
+    try:
+        k = str(EMBEDDED_BRAIN.load_config().get("gemini_api_key", "")).strip()
+        return bool(k) and "FakeKey" not in k
+    except Exception:
+        return False
+
+
+def _init_embedded_brain() -> Any:
+    """Mount otto_brain_server.py in-process in Unified Cloud mode (Render / Docker / OTTO_EMBED_BRAIN=1)."""
+    global EMBEDDED_BRAIN
+    if EMBEDDED_BRAIN is not None:
+        return EMBEDDED_BRAIN
+    embed_flag = os.environ.get("OTTO_EMBED_BRAIN", "").strip().lower()
+    want_embed = embed_flag in ("1", "true", "yes") or bool(os.environ.get("RENDER")) or bool(os.environ.get("SPACE_ID"))
+    if not want_embed or embed_flag in ("0", "false", "no"):
+        return None
+    brain_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "otto_brain_server.py")
+    if not os.path.isfile(brain_file):
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("otto_embedded_brain", brain_file)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["otto_embedded_brain"] = mod
+        spec.loader.exec_module(mod)
+        mod.EMBEDDED_IN_CLOUD = True
+
+        async def _cloud_dispatch(path: str, body: dict[str, Any]) -> None:
+            await _send_robot_ws_fire(REMOTE_KEY, path, body)
+
+        def _cloud_status() -> dict[str, Any] | None:
+            e = REMOTE_ROBOTS.get(REMOTE_KEY)
+            return dict(e.get("status", {})) if (e and isinstance(e.get("status"), dict)) else None
+
+        async def _walkie_inbox_hook(wav_bytes: bytes, text: str, sender: str) -> bool:
+            mp3 = await asyncio.to_thread(_transcode_to_walkie_mp3, wav_bytes)
+            if not mp3:
+                return False
+            clip_id = _store_walkie_clip(mp3)
+            box = WALKIE_INBOX.setdefault(REMOTE_KEY, [])
+            box.insert(
+                0,
+                {
+                    "id": clip_id,
+                    "ts": int(time.time()),
+                    "sender": sender or "Bé ở nhà",
+                    "text": (text or "Lời nhắn thoại từ bé ở nhà")[:220],
+                    "clip_path": f"/remote/walkie/clip/{clip_id}.mp3",
+                    "bytes": len(mp3),
+                },
+            )
+            del box[20:]
+            log.info("Walkie inbox saved child voice clip=%s (%d B): %s", clip_id, len(mp3), text[:60])
+            return True
+
+        mod.CLOUD_DISPATCH_HOOK = _cloud_dispatch
+        mod.CLOUD_STATUS_HOOK = _cloud_status
+        mod.WALKIE_INBOX_HOOK = _walkie_inbox_hook
+        EMBEDDED_BRAIN = mod
+        log.info("Embedded Cloud Super-Brain loaded cleanly (audio_backend=%s)", "pyav" if mod.HAS_PYAV else "libopus-ctypes")
+        return mod
+    except Exception as exc:
+        log.warning("Could not load embedded otto_brain_server.py: %s", exc)
+        return None
 
 
 def _get_active_lock(key: str) -> dict[str, Any] | None:
@@ -1046,8 +1216,16 @@ async def handle_remote_status(request: web.Request) -> web.Response:
 
     bentry = REMOTE_BRAINS.get(key)
     bws = bentry.get("ws") if bentry else None
-    brain_online = bool(bws is not None and not bws.closed and (now - bentry.get("last_seen", 0)) < 90)
-    brain_voice = str(bentry.get("current", "")) if bentry else ""
+    relay_brain_online = bool(bws is not None and not bws.closed and (now - bentry.get("last_seen", 0)) < 90)
+    cloud_brain_online = _embedded_brain_ready()
+    brain_online = relay_brain_online or cloud_brain_online
+    brain_mode = "relay" if relay_brain_online else ("cloud" if cloud_brain_online else "offline")
+    if relay_brain_online and bentry:
+        brain_voice = str(bentry.get("current", ""))
+    elif EMBEDDED_BRAIN is not None:
+        brain_voice = str(EMBEDDED_BRAIN._build_public_brain_status().get("current", ""))
+    else:
+        brain_voice = ""
 
     last_pc_ping = PC_MUSIC_PINGS.get(key, 0.0)
     pc_music_online = bool(last_pc_ping > 0 and (now - last_pc_ping) < 180.0)
@@ -1058,8 +1236,10 @@ async def handle_remote_status(request: web.Request) -> web.Response:
             "online": online,
             "last_seen_sec": round(now - entry["last_seen"], 1) if entry else None,
             "brain_online": brain_online,
+            "brain_mode": brain_mode,
             "brain_voice": brain_voice,
             "pc_music_online": pc_music_online,
+            "walkie_inbox_count": len(WALKIE_INBOX.get(key, [])),
             "lock": _serialize_lock(key),
             "status": entry.get("status", {}) if entry else {},
         },
@@ -1198,14 +1378,20 @@ async def handle_remote_brain_voices(request: web.Request) -> web.Response:
     now = time.time()
     entry = REMOTE_BRAINS.get(key)
     ws = entry.get("ws") if entry else None
-    online = bool(ws is not None and not ws.closed and (now - entry.get("last_seen", 0)) < 90)
+    relay_online = bool(ws is not None and not ws.closed and (now - entry.get("last_seen", 0)) < 90)
+    if relay_online and entry:
+        return web.json_response(
+            {"ok": True, "online": True, "mode": "relay", "current": entry.get("current", ""), "presets": entry.get("presets", [])},
+            headers=_cors_headers(),
+        )
+    if EMBEDDED_BRAIN is not None:
+        st = EMBEDDED_BRAIN._build_public_brain_status()
+        return web.json_response(
+            {"ok": True, "online": _embedded_brain_ready(), "mode": "cloud", "current": st["current"], "presets": st["presets"]},
+            headers=_cors_headers(),
+        )
     return web.json_response(
-        {
-            "ok": True,
-            "online": online,
-            "current": entry.get("current", "") if entry else "",
-            "presets": entry.get("presets", []) if entry else [],
-        },
+        {"ok": True, "online": False, "mode": "offline", "current": "", "presets": []},
         headers=_cors_headers(),
     )
 
@@ -1216,15 +1402,6 @@ async def handle_remote_brain_voice(request: web.Request) -> web.Response:
     if not key:
         return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
 
-    entry = REMOTE_BRAINS.get(key)
-    ws = entry.get("ws") if entry else None
-    if ws is None or ws.closed:
-        return web.json_response(
-            {"ok": False, "online": False, "error": "brain_offline"},
-            status=503,
-            headers=_cors_headers(),
-        )
-
     try:
         payload = await request.json()
     except Exception:
@@ -1234,6 +1411,22 @@ async def handle_remote_brain_voice(request: web.Request) -> web.Response:
     preview = bool(payload.get("preview", True))
     if not preset:
         return web.json_response({"ok": False, "error": "missing_preset"}, status=400, headers=_cors_headers())
+
+    entry = REMOTE_BRAINS.get(key)
+    ws = entry.get("ws") if entry else None
+    if ws is None or ws.closed:
+        if EMBEDDED_BRAIN is not None:
+            updated = EMBEDDED_BRAIN.apply_voice_preset(preset)
+            if not updated:
+                return web.json_response({"ok": False, "error": "unknown_preset"}, status=400, headers=_cors_headers())
+            cur = updated["voice_preset"]
+            label = EMBEDDED_BRAIN.VOICE_PRESETS[cur]["label"]
+            return web.json_response({"ok": True, "mode": "cloud", "current": cur, "label": label}, headers=_cors_headers())
+        return web.json_response(
+            {"ok": False, "online": False, "error": "brain_offline"},
+            status=503,
+            headers=_cors_headers(),
+        )
 
     BRAIN_CMD_SEQ += 1
     cid = f"b{BRAIN_CMD_SEQ}"
@@ -1888,8 +2081,149 @@ async def _on_cleanup(app: web.Application) -> None:
                 pass
 
 
+async def handle_walkie_send(request: web.Request) -> web.Response:
+    """Receive Dad's real recorded voice (4G/LAN), transcode to MP3, and play directly on Otto at home."""
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+
+    ctype = (request.headers.get("Content-Type") or "").lower()
+    raw_audio = b""
+    sender = "Bố Phong"
+    emotion = "loving"
+    action = "wave"
+    if "application/json" in ctype:
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
+        b64 = str(payload.get("audio_b64", "")).strip()
+        if "," in b64 and b64.startswith("data:"):
+            b64 = b64.split(",", 1)[1]
+        try:
+            raw_audio = base64.b64decode(b64) if b64 else b""
+        except Exception:
+            return web.json_response({"ok": False, "error": "bad_base64"}, status=400, headers=_cors_headers())
+        sender = str(payload.get("sender", sender)).strip()[:36] or sender
+        emotion = str(payload.get("emotion", emotion)).strip()[:24] or "loving"
+        action = str(payload.get("action", action)).strip()[:24] or "wave"
+    else:
+        raw_audio = await request.read()
+
+    if len(raw_audio) < 64:
+        return web.json_response({"ok": False, "error": "empty_audio"}, status=400, headers=_cors_headers())
+
+    mp3_bytes = await asyncio.to_thread(_transcode_to_walkie_mp3, raw_audio)
+    if not mp3_bytes:
+        return web.json_response({"ok": False, "error": "transcode_failed"}, status=422, headers=_cors_headers())
+
+    clip_id = _store_walkie_clip(mp3_bytes)
+    clip_url = f"{_public_base_url(request)}/remote/walkie/clip/{clip_id}.mp3"
+
+    delivered = False
+    if REMOTE_ROBOTS.get(key) and REMOTE_ROBOTS[key].get("ws") and not REMOTE_ROBOTS[key]["ws"].closed:
+        await _send_robot_ws_fire(key, "/api/emotion", {"emotion": emotion})
+        await _send_robot_ws_fire(key, "/api/action", {"action": action, "steps": 1, "speed": 650, "amount": 0})
+        delivered = await _send_robot_ws_fire(key, "/api/music", {"action": "play", "song": clip_url})
+        log.info("Walkie-Talkie sent to Otto (%s -> %s, %d B, delivered=%s)", sender, clip_id, len(mp3_bytes), delivered)
+
+    return web.json_response(
+        {
+            "ok": True,
+            "clip_id": clip_id,
+            "clip_url": clip_url,
+            "bytes": len(mp3_bytes),
+            "delivered": delivered,
+            "sender": sender,
+        },
+        headers=_cors_headers(),
+    )
+
+
+async def handle_walkie_clip(request: web.Request) -> web.Response:
+    raw_id = request.match_info.get("clip_id", "").strip()
+    clip_id = raw_id[:-4] if raw_id.endswith(".mp3") else raw_id
+    entry = WALKIE_CLIPS.get(clip_id)
+    if not entry or (time.time() - entry[0]) > WALKIE_CLIP_TTL_SEC:
+        return web.Response(status=404, text="walkie clip expired", headers=_cors_headers())
+    mp3_bytes = entry[1]
+    return web.Response(
+        body=mp3_bytes,
+        status=200,
+        headers={
+            **_cors_headers(),
+            "Content-Type": "audio/mpeg",
+            "Content-Length": str(len(mp3_bytes)),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+async def handle_walkie_inbox_push(request: web.Request) -> web.Response:
+    """Receive child's real voice message from Super-Brain and store in Dad's 4G Walkie Inbox."""
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
+
+    b64 = str(payload.get("audio_b64", "")).strip()
+    text = str(payload.get("text", "Lời nhắn thoại từ bé ở nhà")).strip()[:220]
+    sender = str(payload.get("sender", "Bé ở nhà")).strip()[:36] or "Bé ở nhà"
+    try:
+        raw_audio = base64.b64decode(b64) if b64 else b""
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_base64"}, status=400, headers=_cors_headers())
+
+    mp3_bytes = await asyncio.to_thread(_transcode_to_walkie_mp3, raw_audio)
+    if not mp3_bytes:
+        return web.json_response({"ok": False, "error": "transcode_failed"}, status=422, headers=_cors_headers())
+
+    clip_id = _store_walkie_clip(mp3_bytes)
+    item = {
+        "id": clip_id,
+        "ts": int(time.time()),
+        "sender": sender,
+        "text": text,
+        "clip_path": f"/remote/walkie/clip/{clip_id}.mp3",
+        "bytes": len(mp3_bytes),
+    }
+    box = WALKIE_INBOX.setdefault(key, [])
+    box.insert(0, item)
+    del box[20:]
+    log.info("Walkie inbox PUSHED clip=%s (%d B) from %s: %s", clip_id, len(mp3_bytes), sender, text[:60])
+    return web.json_response({"ok": True, "id": clip_id, "count": len(box)}, headers=_cors_headers())
+
+
+async def handle_walkie_inbox_get(request: web.Request) -> web.Response:
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    base = _public_base_url(request)
+    now = time.time()
+    raw_box = WALKIE_INBOX.get(key, [])
+    live_msgs: list[dict[str, Any]] = []
+    for item in raw_box:
+        cid = item.get("id", "")
+        clip = WALKIE_CLIPS.get(cid)
+        if clip and (now - clip[0]) <= WALKIE_CLIP_TTL_SEC:
+            live_msgs.append({**item, "clip_url": f"{base}{item['clip_path']}"})
+    WALKIE_INBOX[key] = [m for m in raw_box if m.get("id") in {x["id"] for x in live_msgs}]
+    return web.json_response({"ok": True, "count": len(live_msgs), "messages": live_msgs}, headers=_cors_headers())
+
+
+async def handle_walkie_clear(request: web.Request) -> web.Response:
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    WALKIE_INBOX.pop(key, None)
+    return web.json_response({"ok": True, "count": 0}, headers=_cors_headers())
+
+
 def create_app() -> web.Application:
-    app = web.Application()
+    app = web.Application(client_max_size=4 * 1024 * 1024)
     app.on_startup.append(_prewarm_popular_songs)
     app.on_shutdown.append(_on_shutdown)
     app.on_cleanup.append(_on_cleanup)
@@ -1913,12 +2247,37 @@ def create_app() -> web.Application:
     app.router.add_get("/remote/brain/ws", handle_remote_brain_ws)
     app.router.add_get("/remote/brain/voices", handle_remote_brain_voices)
     app.router.add_post("/remote/brain/voice", handle_remote_brain_voice)
+    app.router.add_post("/remote/walkie/send", handle_walkie_send)
+    app.router.add_get("/remote/walkie/clip/{clip_id}", handle_walkie_clip)
+    app.router.add_post("/remote/walkie/inbox_push", handle_walkie_inbox_push)
+    app.router.add_get("/remote/walkie/inbox", handle_walkie_inbox_get)
+    app.router.add_post("/remote/walkie/clear", handle_walkie_clear)
     app.router.add_route("OPTIONS", "/remote/status", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/cmd", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/lock", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/pc_ping", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/brain/voices", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/brain/voice", handle_remote_options)
+    app.router.add_route("OPTIONS", "/remote/walkie/send", handle_remote_options)
+    app.router.add_route("OPTIONS", "/remote/walkie/inbox_push", handle_remote_options)
+    app.router.add_route("OPTIONS", "/remote/walkie/inbox", handle_remote_options)
+    app.router.add_route("OPTIONS", "/remote/walkie/clear", handle_remote_options)
+
+    # Unified Cloud Mode (Phương án 1): mount Super-Brain OTA & Xiaozhi Opus WebSocket directly!
+    brain_mod = _init_embedded_brain()
+    if brain_mod is not None:
+        app.on_startup.append(brain_mod.on_startup)
+        app.on_cleanup.append(brain_mod.on_cleanup)
+        app.router.add_get("/ota/", brain_mod.handle_ota)
+        app.router.add_post("/ota/", brain_mod.handle_ota)
+        app.router.add_get("/ota", brain_mod.handle_ota)
+        app.router.add_post("/ota", brain_mod.handle_ota)
+        app.router.add_get("/xiaozhi/v1/", brain_mod.handle_ws)
+        app.router.add_get("/xiaozhi/v1", brain_mod.handle_ws)
+        app.router.add_get("/voices", brain_mod.handle_voices_get)
+        app.router.add_post("/voice", brain_mod.handle_voice_post)
+        app.router.add_route("OPTIONS", "/voices", handle_remote_options)
+        app.router.add_route("OPTIONS", "/voice", handle_remote_options)
     return app
 
 
