@@ -902,12 +902,15 @@ async def handle_play(request: web.Request) -> web.StreamResponse:
 
 
 async def handle_apk(_request: web.Request) -> web.StreamResponse:
-    apk_path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "android-app",
-        "dist",
-        "OttoStudio.apk",
-    )
+    apk_path = os.environ.get("OTTO_APK_PATH", "").strip()
+    if not apk_path or not os.path.isfile(apk_path):
+        local_same_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "OttoStudio.apk")
+        apk_path = local_same_dir if os.path.isfile(local_same_dir) else os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "android-app",
+            "dist",
+            "OttoStudio.apk",
+        )
     if not os.path.isfile(apk_path):
         return web.Response(status=404, text="OttoStudio.apk not built yet")
     return web.FileResponse(
@@ -923,11 +926,13 @@ def _cors_headers() -> dict[str, str]:
     return {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, X-Remote-Key",
+        "Access-Control-Allow-Headers": "Content-Type, X-Remote-Key, X-Client-Id",
     }
 
 
 REMOTE_KEY = os.environ.get("OTTO_REMOTE_KEY", "phong-otto").strip() or "phong-otto"
+LOCK_ADMIN_PIN = os.environ.get("OTTO_ADMIN_PIN", "1234").strip() or "1234"
+LOCK_TTL_SEC = 45.0
 REMOTE_ROBOTS: dict[str, dict[str, Any]] = {}
 REMOTE_PENDING: dict[str, asyncio.Future] = {}
 REMOTE_CMD_SEQ = 0
@@ -935,6 +940,29 @@ REMOTE_BRAINS: dict[str, dict[str, Any]] = {}
 BRAIN_PENDING: dict[str, asyncio.Future] = {}
 BRAIN_CMD_SEQ = 0
 PC_MUSIC_PINGS: dict[str, float] = {}
+REMOTE_LOCKS: dict[str, dict[str, Any]] = {}
+
+
+def _get_active_lock(key: str) -> dict[str, Any] | None:
+    lk = REMOTE_LOCKS.get(key)
+    if not lk:
+        return None
+    if time.time() >= float(lk.get("expires_at", 0.0)):
+        REMOTE_LOCKS.pop(key, None)
+        return None
+    return lk
+
+
+def _serialize_lock(key: str) -> dict[str, Any]:
+    lk = _get_active_lock(key)
+    if not lk:
+        return {"locked": False, "holder_id": "", "holder_name": "", "ttl_sec": 0.0}
+    return {
+        "locked": True,
+        "holder_id": lk["holder_id"],
+        "holder_name": lk["holder_name"],
+        "ttl_sec": round(max(0.0, lk["expires_at"] - time.time()), 1),
+    }
 
 
 def _check_remote_key(request: web.Request) -> str | None:
@@ -1032,10 +1060,70 @@ async def handle_remote_status(request: web.Request) -> web.Response:
             "brain_online": brain_online,
             "brain_voice": brain_voice,
             "pc_music_online": pc_music_online,
+            "lock": _serialize_lock(key),
             "status": entry.get("status", {}) if entry else {},
         },
         headers=_cors_headers(),
     )
+
+
+async def handle_remote_lock_get(request: web.Request) -> web.Response:
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    return web.json_response({"ok": True, **_serialize_lock(key)}, headers=_cors_headers())
+
+
+async def handle_remote_lock_post(request: web.Request) -> web.Response:
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
+
+    action = str(payload.get("action", "claim")).lower().strip()
+    client_id = str(payload.get("client_id") or request.headers.get("X-Client-Id") or "").strip()[:64]
+    name = str(payload.get("name", "Thiết bị")).strip()[:36] or "Thiết bị"
+    pin = str(payload.get("pin", "")).strip()
+    now = time.time()
+    lk = _get_active_lock(key)
+
+    if action == "release":
+        if lk and client_id and lk["holder_id"] == client_id:
+            REMOTE_LOCKS.pop(key, None)
+            log.info("Controller lock RELEASED by %s (%s)", name, client_id)
+            return web.json_response({"ok": True, "released": True, **_serialize_lock(key)}, headers=_cors_headers())
+        return web.json_response({"ok": True, "released": False, **_serialize_lock(key)}, headers=_cors_headers())
+
+    if not client_id:
+        return web.json_response({"ok": False, "error": "missing_client_id"}, status=400, headers=_cors_headers())
+
+    if action == "takeover":
+        if pin != LOCK_ADMIN_PIN:
+            return web.json_response({"ok": False, "granted": False, "error": "wrong_pin", **_serialize_lock(key)}, status=403, headers=_cors_headers())
+        REMOTE_LOCKS[key] = {"holder_id": client_id, "holder_name": name, "claimed_at": now, "expires_at": now + LOCK_TTL_SEC}
+        log.info("Controller lock TAKEOVER by %s (%s)", name, client_id)
+        return web.json_response({"ok": True, "granted": True, "takeover": True, **_serialize_lock(key)}, headers=_cors_headers())
+
+    if action in ("claim", "heartbeat"):
+        if lk is None or lk["holder_id"] == client_id:
+            REMOTE_LOCKS[key] = {
+                "holder_id": client_id,
+                "holder_name": name,
+                "claimed_at": lk["claimed_at"] if lk else now,
+                "expires_at": now + LOCK_TTL_SEC,
+            }
+            if lk is None:
+                log.info("Controller lock CLAIMED by %s (%s)", name, client_id)
+            return web.json_response({"ok": True, "granted": True, **_serialize_lock(key)}, headers=_cors_headers())
+        return web.json_response(
+            {"ok": False, "granted": False, "error": "busy", **_serialize_lock(key)},
+            headers=_cors_headers(),
+        )
+
+    return web.json_response({"ok": False, "error": "unknown_action"}, status=400, headers=_cors_headers())
 
 
 async def handle_remote_pc_ping(request: web.Request) -> web.Response:
@@ -1204,6 +1292,22 @@ async def handle_remote_cmd(request: web.Request) -> web.Response:
     body = payload.get("body")
     if not path.startswith("/api/"):
         return web.json_response({"ok": False, "error": "invalid_path"}, status=400, headers=_cors_headers())
+
+    # Enforce exclusive single-controller lock when active (allow read-only dance listing)
+    is_readonly = (path == "/api/dances" and isinstance(body, dict) and body.get("action") in ("list", "get"))
+    lk = _get_active_lock(key)
+    client_id = str(payload.get("client_id") or request.headers.get("X-Client-Id") or "").strip()
+    if lk is not None and not is_readonly and client_id != lk["holder_id"]:
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "controller_locked",
+                "holder_name": lk["holder_name"],
+                "ttl_sec": round(max(0.0, lk["expires_at"] - time.time()), 1),
+            },
+            status=423,
+            headers=_cors_headers(),
+        )
 
     REMOTE_CMD_SEQ += 1
     cid = f"c{REMOTE_CMD_SEQ}"
@@ -1803,12 +1907,15 @@ def create_app() -> web.Application:
     app.router.add_get("/remote/ws", handle_remote_ws)
     app.router.add_get("/remote/status", handle_remote_status)
     app.router.add_post("/remote/cmd", handle_remote_cmd)
+    app.router.add_get("/remote/lock", handle_remote_lock_get)
+    app.router.add_post("/remote/lock", handle_remote_lock_post)
     app.router.add_post("/remote/pc_ping", handle_remote_pc_ping)
     app.router.add_get("/remote/brain/ws", handle_remote_brain_ws)
     app.router.add_get("/remote/brain/voices", handle_remote_brain_voices)
     app.router.add_post("/remote/brain/voice", handle_remote_brain_voice)
     app.router.add_route("OPTIONS", "/remote/status", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/cmd", handle_remote_options)
+    app.router.add_route("OPTIONS", "/remote/lock", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/pc_ping", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/brain/voices", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/brain/voice", handle_remote_options)
