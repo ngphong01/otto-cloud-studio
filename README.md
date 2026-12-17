@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ngphong01/otto-youtube-cloud/releases/latest">
+  <a href="https://github.com/ngphong01/otto-cloud-studio/releases/latest">
     <img src="https://img.shields.io/badge/Download-OttoStudio.apk%20(v3.3.2)-10b981?style=for-the-badge&logo=android&logoColor=white&labelColor=0f172a" alt="Download APK" />
   </a>
   <img src="https://img.shields.io/badge/Python-3.12-38bdf8?style=for-the-badge&logo=python&logoColor=white&labelColor=0f172a" alt="Python 3.12" />
@@ -29,9 +29,9 @@
 
 ## Tải ứng dụng Android
 
-Tải trực tiếp gói cài đặt **OttoStudio.apk** tại mục [GitHub Releases](https://github.com/ngphong01/otto-youtube-cloud/releases/latest) hoặc tải nhanh 1 chạm:
+Tải trực tiếp gói cài đặt **OttoStudio.apk** tại mục [GitHub Releases](https://github.com/ngphong01/otto-cloud-studio/releases/latest) hoặc tải nhanh 1 chạm:
 
-- **Link GitHub Releases:** [OttoStudio.apk (v3.3.2)](https://github.com/ngphong01/otto-youtube-cloud/releases/latest/download/OttoStudio.apk)
+- **Link GitHub Releases:** [OttoStudio.apk (v3.3.2)](https://github.com/ngphong01/otto-cloud-studio/releases/latest/download/OttoStudio.apk)
 - **Link Cloud dự phòng:** [https://otto-youtube-cloud.onrender.com/apk](https://otto-youtube-cloud.onrender.com/apk)
 
 ---
@@ -137,7 +137,7 @@ OTTO_EMBED_BRAIN=1 GEMINI_API_KEY="YOUR_GEMINI_API_KEY" python otto_youtube_serv
 ## Cấu trúc dự án
 
 ```text
-otto-youtube-cloud/
+otto-cloud-studio/
 ├── assets/
 │   └── banner.svg
 ├── Dockerfile
