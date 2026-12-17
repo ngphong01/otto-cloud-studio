@@ -222,11 +222,11 @@ def _search_soundcloud(query: str) -> dict[str, Any] | None:
         "no_warnings": True,
         "format": "http_mp3_1_0/bestaudio[protocol=https]/bestaudio/best",
         "noplaylist": True,
-        "socket_timeout": 5,
+        "socket_timeout": 4,
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"scsearch4:{query}", download=False)
+            info = ydl.extract_info(f"scsearch3:{query}", download=False)
             entries = [e for e in (info.get("entries") or []) if e and e.get("url")]
             best: dict[str, Any] | None = None
             best_score = -1.0
@@ -435,6 +435,51 @@ def _fetch_yt_oembed(vid: str) -> tuple[str, str] | None:
     return None
 
 
+def _yt_search_queries(title: str, author: str = "") -> list[str]:
+    full_q = _clean_yt_title_for_search(title, author)
+    au_norm = _strip_accents_lower(re.sub(r"\s*-\s*Topic$|\s*Official$", "", author or "", flags=re.IGNORECASE))
+    combo_low = f"{title} {author}".lower()
+    style_hint = ""
+    for kw in ("remix", "lofi", "lo-fi", "piano", "acoustic", "cover", "nonstop", "edm"):
+        if kw in combo_low:
+            style_hint = kw
+            break
+
+    raw_parts = re.split(r"[,|–—/•]+|\s+-\s+", title or "")
+    seg_queries: list[str] = []
+    for part in raw_parts:
+        seg = _clean_yt_title_for_search(part, "")
+        seg_norm = _strip_accents_lower(seg)
+        words = seg.split()
+        if len(words) < 2 or len(seg_norm) < 4:
+            continue
+        if au_norm and (seg_norm == au_norm or seg_norm in au_norm):
+            continue
+        if len(words) > 7:
+            seg = " ".join(words[:7])
+        if style_hint and style_hint not in seg.lower():
+            seg = f"{seg} {style_hint}"
+        seg_queries.append(seg)
+
+    ordered: list[str] = []
+    if len(full_q.split()) <= 10:
+        ordered.append(full_q)
+        ordered.extend(seg_queries[:2])
+    else:
+        ordered.extend(seg_queries[:2])
+        ordered.append(" ".join(full_q.split()[:7]))
+        ordered.append(full_q)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for q in ordered:
+        k = _strip_accents_lower(q)
+        if k and k not in seen:
+            seen.add(k)
+            deduped.append(q)
+    return deduped or [full_q]
+
+
 async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[str, Any] | None:
     def _wrap(res: dict[str, Any], override_title: str = "") -> dict[str, Any]:
         tok = secrets.token_hex(6)
@@ -456,7 +501,7 @@ async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[s
         yt_task = asyncio.create_task(asyncio.to_thread(_yt_extract_stream, yt_vid, True))
         oe_task = asyncio.create_task(asyncio.to_thread(_fetch_yt_oembed, yt_vid))
         try:
-            yt_r = await asyncio.wait_for(yt_task, timeout=3.0 if os.environ.get("RENDER") else 6.0)
+            yt_r = await asyncio.wait_for(yt_task, timeout=2.0 if os.environ.get("RENDER") else 6.0)
         except Exception:
             yt_r = None
         if yt_r and yt_r.get("direct_url"):
@@ -470,14 +515,16 @@ async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[s
             oe = None
         if oe:
             yt_title, yt_author = oe
-            clean_q = _clean_yt_title_for_search(yt_title, yt_author)
-            log.info("YouTube oEmbed '%s' -> strict match search: '%s'", yt_title, clean_q)
-            matched = await _resolve_best_song_async(clean_q, min_score=0.42)
-            if matched:
-                if matched.get("match_score", 0.0) >= 0.58:
-                    matched["title"] = yt_title
-                matched["source"] = f"youtube+{matched['source']}"
-                return matched
+            candidates = _yt_search_queries(yt_title, yt_author)
+            for idx, cand_q in enumerate(candidates[:2]):
+                req_score = 0.42 if idx == 0 else 0.36
+                log.info("YouTube oEmbed '%s' -> match try #%d: '%s'", yt_title, idx + 1, cand_q)
+                matched = await _resolve_best_song_async(cand_q, min_score=req_score)
+                if matched:
+                    if matched.get("match_score", 0.0) >= 0.58 and idx == 0 and len(yt_title) <= 68:
+                        matched["title"] = yt_title
+                    matched["source"] = f"youtube+{matched['source']}"
+                    return matched
             log.warning("YouTube fallback rejected all low-relevance candidates for '%s'", yt_title)
         return None
 
@@ -491,7 +538,7 @@ async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[s
     has_vn = any(ord(ch) > 127 for ch in query)
     tasks = {
         asyncio.create_task(run_engine(_search_zingmp3, "zingmp3", 3.2)),
-        asyncio.create_task(run_engine(_search_soundcloud, "soundcloud", 4.5)),
+        asyncio.create_task(run_engine(_search_soundcloud, "soundcloud", 5.2)),
         asyncio.create_task(run_engine(_search_jiosaavn, "jiosaavn", 3.0)),
         asyncio.create_task(run_engine(_search_audius, "audius", 3.0)),
     }
@@ -499,7 +546,7 @@ async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[s
     best_res: dict[str, Any] | None = None
     best_score = -1.0
     pending = set(tasks)
-    deadline = time.time() + (4.5 if min_score > 0 else 3.6)
+    deadline = time.time() + (5.2 if min_score > 0 else 3.8)
 
     while pending:
         rem = max(0.05, deadline - time.time())
