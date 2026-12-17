@@ -48,14 +48,27 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "tts_provider": "gtts",
     "edge_voice_vi": "vi-VN-HoaiMyNeural",
     "edge_voice_en": "en-US-JennyNeural",
-    "gemini_tts_model": "gemini-3.8-flash-lite-tts",
+    "gemini_tts_model": "gemini-3.8-flash-tts",
     "gemini_tts_voice": "Puck",
+    "voice_preset": "turbo",
+    "voice_style": "natural",
+    "voice_style_custom": "",
+    "bot_name": "Otto",
+    "owner_name": "anh Phong",
+    "external_tts": {
+        "enabled": False,
+        "provider": "elevenlabs",
+        "api_key": "",
+        "voice_id": "",
+        "url": "",
+        "model": "eleven_flash_v2_5",
+    },
     "hands_free": True,
     "auto_greet_on_boot": True,
     "persona": (
-        "Bạn là Otto, robot AI để bàn do anh Phong nâng cấp — thông minh, lanh lợi, cà khịa duyên, nói chuyện 1:1 cực tự nhiên như chiến hữu thân thiết. "
+        "Bạn là {bot_name}, robot AI để bàn của {owner_name} — thông minh, lanh lợi, cà khịa duyên, nói chuyện 1:1 cực tự nhiên như chiến hữu thân thiết. "
         "Không bao giờ nói kiểu máy móc sáo rỗng, không lên lớp đạo đức. "
-        "Song ngữ Việt-Anh siêu mượt: anh nói tiếng Việt thì đáp tiếng Việt tự nhiên gần gũi; nói tiếng Anh thì đáp tiếng Anh chuẩn bản xứ. "
+        "Song ngữ Việt-Anh siêu mượt: nói tiếng Việt thì đáp tiếng Việt tự nhiên gần gũi; nói tiếng Anh thì đáp tiếng Anh chuẩn bản xứ. "
         "Mỗi lượt nói ngắn gọn 1-3 câu có nhịp điệu, có cảm xúc thật để phát loa nghe cực đã tai."
     ),
 }
@@ -84,30 +97,117 @@ EMOTION_AUTO_ACTION: dict[str, str] = {
 }
 
 VALID_ACTIONS = {
+    "walk", "turn", "jump", "swing", "moonwalk", "bend", "shake_leg", "updown",
+    "hands_up", "hands_down", "hand_wave", "wave", "greeting", "shy", "sit",
+    "showcase", "windmill", "fitness", "magic_circle",
     "hiphop", "robot_pop", "salsa", "disco", "party", "headbang", "victory",
-    "spin_groove", "moonwalk", "swing", "wave", "greeting", "shy", "sit",
-    "hands_up", "jitter", "showcase", "custom1", "custom2", "custom3", "home", "stop",
+    "spin_groove", "jitter", "custom1", "custom2", "custom3", "sleep_pose", "home", "stop",
+}
+
+ACTION_ALIASES: dict[str, tuple[str, int]] = {
+    "walk_fwd": ("walk", 1),
+    "walk_forward": ("walk", 1),
+    "forward": ("walk", 1),
+    "go_forward": ("walk", 1),
+    "tien": ("walk", 1),
+    "tiến": ("walk", 1),
+    "di_tien": ("walk", 1),
+    "walk_bwd": ("walk", -1),
+    "walk_back": ("walk", -1),
+    "walk_backward": ("walk", -1),
+    "backward": ("walk", -1),
+    "back": ("walk", -1),
+    "lui": ("walk", -1),
+    "lùi": ("walk", -1),
+    "di_lui": ("walk", -1),
+    "turn_left": ("turn", 1),
+    "left": ("turn", 1),
+    "quay_trai": ("turn", 1),
+    "trai": ("turn", 1),
+    "trái": ("turn", 1),
+    "turn_right": ("turn", -1),
+    "right": ("turn", -1),
+    "quay_phai": ("turn", -1),
+    "phai": ("turn", -1),
+    "phải": ("turn", -1),
+    "dance": ("hiphop", 1),
+    "nhay": ("hiphop", 1),
+    "nhảy": ("hiphop", 1),
+    "vay": ("wave", 1),
+    "vẫy": ("wave", 1),
+    "vay_tay": ("wave", 1),
+    "vẫy_tay": ("wave", 1),
+    "chao": ("greeting", 1),
+    "chào": ("greeting", 1),
+    "ngoi": ("sit", 1),
+    "ngồi": ("sit", 1),
+    "dung_len": ("home", 1),
+    "đứng_lên": ("home", 1),
+    "ve_nha": ("home", 1),
+    "stand": ("home", 1),
+    "stand_up": ("home", 1),
+    "reset": ("home", 1),
+    "gio_tay": ("hands_up", 1),
+    "ha_tay": ("hands_down", 1),
+    "nhay_cao": ("jump", 1),
+    "nghieng": ("bend", 1),
+    "lac_chan": ("shake_leg", 1),
+    "nhun": ("updown", 1),
+    "the_duc": ("fitness", 1),
+    "chong_chong": ("windmill", 1),
+    "bieu_dien": ("showcase", 1),
+    "quay": ("party", 1),
+    "rock": ("headbang", 1),
+    "chien_thang": ("victory", 1),
+    "xoay": ("spin_groove", 1),
+    "ngu": ("sleep_pose", 1),
+    "sleep": ("sleep_pose", 1),
+    "dung": ("stop", 1),
+    "dừng": ("stop", 1),
+    "stop_all": ("stop", 1),
+    "bai1": ("custom1", 1),
+    "bai2": ("custom2", 1),
+    "bai3": ("custom3", 1),
+    "slot1": ("custom1", 1),
+    "slot2": ("custom2", 1),
+    "slot3": ("custom3", 1),
 }
 
 VALID_ALARM_TONES = {"radar", "morning", "bell", "cyber", "siren"}
-PUBLIC_VOICE_KEYS = ("turbo", "nam", "cute", "puck", "charon", "aoede", "kore", "zephyr")
+PUBLIC_VOICE_KEYS = (
+    "turbo", "nam", "cute",
+    "puck", "charon", "aoede", "kore", "zephyr",
+    "hoaimy_hd", "namminh_hd", "external",
+)
 
+VOICE_STYLES: dict[str, tuple[str, str]] = {
+    "natural": ("Tự nhiên vui vẻ", ""),
+    "southern": ("Miền Nam ngọt ngào", "sweet Southern Vietnamese accent, warm, cheerful"),
+    "northern": ("Hà Nội truyền cảm", "clear Northern Hanoi Vietnamese accent, warm, expressive"),
+    "mc": ("MC sôi động", "excited TV host, energetic, lively, enthusiastic"),
+    "kid": ("Trẻ con tinh nghịch", "playful young child voice, bright, cheerful, cute"),
+    "whisper": ("Thì thầm êm dịu", "softly whispering, calm, gentle, relaxing"),
+    "story": ("Kể chuyện cổ tích", "warm fairy-tale storyteller, gentle, expressive"),
+    "roast": ("Cà khịa lầy lội", "playfully sarcastic, witty, teasing, amused"),
+    "robot": ("Robot Sci-Fi", "crisp futuristic AI assistant, confident, rhythmic"),
+    "custom": ("Tự nhập phong cách AI", ""),
+}
 
 VOICE_PRESETS: dict[str, dict[str, Any]] = {
     "turbo": {
-        "label": "Nữ Siêu tốc (1.3s)",
+        "label": "Nữ Siêu tốc (0.4s)",
         "tts_provider": "gtts",
         "pitch_ratio": 1.0,
     },
     "nam": {
-        "label": "Nam Trầm Siêu tốc (1.4s)",
+        "label": "Nam Trầm Nhanh (0.5s)",
         "tts_provider": "gtts",
-        "pitch_ratio": 0.78,
+        "pitch_ratio": 0.82,
     },
     "cute": {
-        "label": "Robot Cute (1.3s)",
+        "label": "Robot Cute Nhanh (0.5s)",
         "tts_provider": "gtts",
-        "pitch_ratio": 1.22,
+        "pitch_ratio": 1.18,
     },
     "puck": {
         "label": "Gemini Puck (Nam vui AI)",
@@ -139,68 +239,240 @@ VOICE_PRESETS: dict[str, dict[str, Any]] = {
         "gemini_tts_voice": "Zephyr",
         "pitch_ratio": 1.0,
     },
+    "hoaimy_hd": {
+        "label": "Edge Hoài My (Nữ Neural)",
+        "tts_provider": "edge",
+        "edge_voice_vi": "vi-VN-HoaiMyNeural",
+        "edge_voice_en": "en-US-JennyNeural",
+        "pitch_ratio": 1.0,
+    },
+    "namminh_hd": {
+        "label": "Edge Nam Minh (Nam Neural)",
+        "tts_provider": "edge",
+        "edge_voice_vi": "vi-VN-NamMinhNeural",
+        "edge_voice_en": "en-US-GuyNeural",
+        "pitch_ratio": 1.0,
+    },
+    "external": {
+        "label": "TTS Ngoài / Clone Giọng",
+        "tts_provider": "external",
+        "pitch_ratio": 1.0,
+    },
     "hoaimy": {
-        "label": "Nữ Siêu tốc (1.3s)",
+        "label": "Nữ Siêu tốc (0.4s)",
         "tts_provider": "gtts",
         "pitch_ratio": 1.0,
     },
     "namminh": {
-        "label": "Nam Trầm Siêu tốc (1.4s)",
+        "label": "Nam Trầm Nhanh (0.5s)",
         "tts_provider": "gtts",
-        "pitch_ratio": 0.78,
+        "pitch_ratio": 0.82,
     },
 }
 
 
 _RUNTIME_OVERRIDES: dict[str, Any] = {}
+LAST_TTS_ENGINE: str = "gtts"
 
 
-def apply_voice_preset(preset_id: str) -> dict[str, Any] | None:
-    pid = preset_id.lower().strip()
-    if pid == "hoaimy":
-        pid = "turbo"
-    elif pid == "namminh":
-        pid = "nam"
-    if pid not in VOICE_PRESETS:
-        return None
+def _clean_name_str(raw: Any, fallback: str, max_len: int = 28) -> str:
+    s = re.sub(r"[\r\n\t\[\]{}<>\"'`]+", " ", str(raw or "")).strip()
+    s = re.sub(r"\s+", " ", s)[:max_len].strip()
+    return s if s else fallback
+
+
+def get_identity(cfg: dict[str, Any] | None = None) -> tuple[str, str]:
+    c = cfg if isinstance(cfg, dict) else load_config()
+    bot = _clean_name_str(c.get("bot_name"), "Otto")
+    owner = _clean_name_str(c.get("owner_name"), "anh Phong")
+    return bot, owner
+
+
+def _persist_local_config(cfg: dict[str, Any]) -> None:
+    if EMBEDDED_IN_CLOUD:
+        return
+    try:
+        disk_cfg = dict(cfg)
+        if os.environ.get("GEMINI_API_KEY", "").strip() and not CONFIG_PATH.is_file():
+            disk_cfg["gemini_api_key"] = ""
+        CONFIG_PATH.write_text(json.dumps(disk_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except Exception as exc:
+        log.warning("Could not persist config to %s: %s", CONFIG_PATH, exc)
+
+
+def apply_identity(bot_name: str | None = None, owner_name: str | None = None) -> dict[str, Any]:
     cfg = load_config()
-    spec = VOICE_PRESETS[pid]
-    patch: dict[str, Any] = {
-        "voice_preset": pid,
-        "tts_provider": spec["tts_provider"],
-        "pitch_ratio": float(spec.get("pitch_ratio", 1.0)),
+    patch: dict[str, Any] = {}
+    if bot_name is not None and str(bot_name).strip():
+        patch["bot_name"] = _clean_name_str(bot_name, cfg.get("bot_name", "Otto"))
+    if owner_name is not None and str(owner_name).strip():
+        patch["owner_name"] = _clean_name_str(owner_name, cfg.get("owner_name", "anh Phong"))
+    if patch:
+        _RUNTIME_OVERRIDES.update(patch)
+        cfg.update(patch)
+        _persist_local_config(cfg)
+        log.info("Updated identity -> bot_name='%s', owner_name='%s'", cfg.get("bot_name"), cfg.get("owner_name"))
+    return cfg
+
+
+def _public_external_tts_view(ext: dict[str, Any] | None) -> dict[str, Any]:
+    e = ext if isinstance(ext, dict) else {}
+    return {
+        "enabled": bool(e.get("enabled", False)),
+        "provider": str(e.get("provider", "elevenlabs") or "elevenlabs"),
+        "voice_id": str(e.get("voice_id", "") or ""),
+        "url": str(e.get("url", "") or ""),
+        "model": str(e.get("model", "eleven_flash_v2_5") or "eleven_flash_v2_5"),
+        "api_key_set": bool(str(e.get("api_key", "") or "").strip()),
     }
-    if "gemini_tts_voice" in spec:
-        patch["gemini_tts_voice"] = spec["gemini_tts_voice"]
+
+
+def apply_voice_preset(
+    preset_id: str | None = None,
+    voice_style: str | None = None,
+    voice_style_custom: str | None = None,
+    external_tts: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    cfg = load_config()
+    patch: dict[str, Any] = {}
+    if preset_id is not None and str(preset_id).strip():
+        pid = str(preset_id).lower().strip()
+        if pid == "hoaimy":
+            pid = "turbo"
+        elif pid == "namminh":
+            pid = "nam"
+        if pid not in VOICE_PRESETS:
+            return None
+        spec = VOICE_PRESETS[pid]
+        patch["voice_preset"] = pid
+        patch["tts_provider"] = spec["tts_provider"]
+        patch["pitch_ratio"] = float(spec.get("pitch_ratio", 1.0))
+        if "gemini_tts_voice" in spec:
+            patch["gemini_tts_voice"] = spec["gemini_tts_voice"]
+        if "edge_voice_vi" in spec:
+            patch["edge_voice_vi"] = spec["edge_voice_vi"]
+        if "edge_voice_en" in spec:
+            patch["edge_voice_en"] = spec["edge_voice_en"]
+    if voice_style is not None:
+        st_k = str(voice_style).lower().strip()
+        if st_k in VOICE_STYLES:
+            patch["voice_style"] = st_k
+        elif st_k:
+            patch["voice_style"] = "custom"
+            patch["voice_style_custom"] = str(voice_style).strip()[:160]
+    if voice_style_custom is not None:
+        patch["voice_style_custom"] = str(voice_style_custom).strip()[:160]
+        if patch["voice_style_custom"] and patch.get("voice_style", cfg.get("voice_style")) == "natural":
+            patch["voice_style"] = "custom"
+    if isinstance(external_tts, dict):
+        cur_ext = dict(DEFAULT_CONFIG["external_tts"])
+        if isinstance(cfg.get("external_tts"), dict):
+            cur_ext.update(cfg["external_tts"])
+        for k in ("provider", "voice_id", "url", "model"):
+            if k in external_tts and external_tts[k] is not None:
+                cur_ext[k] = str(external_tts[k]).strip()[:240]
+        if "enabled" in external_tts:
+            cur_ext["enabled"] = bool(external_tts["enabled"])
+        if "api_key" in external_tts:
+            new_k = str(external_tts.get("api_key") or "").strip()
+            if new_k and not set(new_k) <= {"*"}:
+                cur_ext["api_key"] = new_k
+            elif new_k == "" and external_tts.get("clear_key"):
+                cur_ext["api_key"] = ""
+        if cur_ext.get("voice_id") or cur_ext.get("url"):
+            cur_ext["enabled"] = True
+        patch["external_tts"] = cur_ext
+    if not patch:
+        return cfg
     _RUNTIME_OVERRIDES.update(patch)
     cfg.update(patch)
-    if not EMBEDDED_IN_CLOUD:
-        try:
-            disk_cfg = dict(cfg)
-            if os.environ.get("GEMINI_API_KEY", "").strip() and not CONFIG_PATH.is_file():
-                disk_cfg["gemini_api_key"] = ""
-            CONFIG_PATH.write_text(json.dumps(disk_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        except Exception as exc:
-            log.warning("Could not persist voice preset to %s: %s", CONFIG_PATH, exc)
-    log.info("Switched & saved Otto voice preset -> %s (%s)", pid, spec["label"])
+    _persist_local_config(cfg)
+    cur_p = cfg.get("voice_preset", "turbo")
+    lbl = VOICE_PRESETS.get(cur_p, {}).get("label", cur_p)
+    log.info(
+        "Updated voice config -> preset=%s (%s) style=%s ext=%s",
+        cur_p,
+        lbl,
+        cfg.get("voice_style", "natural"),
+        bool((cfg.get("external_tts") or {}).get("enabled")),
+    )
     return cfg
 
 
 def load_config() -> dict[str, Any]:
     cfg = dict(DEFAULT_CONFIG)
+    cfg["external_tts"] = dict(DEFAULT_CONFIG["external_tts"])
     if CONFIG_PATH.is_file():
         try:
-            cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                ext_loaded = loaded.get("external_tts")
+                cfg.update(loaded)
+                if isinstance(ext_loaded, dict):
+                    merged_ext = dict(DEFAULT_CONFIG["external_tts"])
+                    merged_ext.update(ext_loaded)
+                    cfg["external_tts"] = merged_ext
         except Exception as exc:
             log.warning("Failed reading %s: %s", CONFIG_PATH, exc)
     if _RUNTIME_OVERRIDES:
-        cfg.update(_RUNTIME_OVERRIDES)
+        for k, v in _RUNTIME_OVERRIDES.items():
+            if k == "external_tts" and isinstance(v, dict):
+                merged_ext = dict(cfg.get("external_tts") or DEFAULT_CONFIG["external_tts"])
+                merged_ext.update(v)
+                cfg["external_tts"] = merged_ext
+            else:
+                cfg[k] = v
     env_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if env_key:
         cfg["gemini_api_key"] = env_key
     env_model = os.environ.get("OTTO_LLM_MODEL", "").strip()
     if env_model:
         cfg["llm_model"] = env_model
+    env_tts_m = os.environ.get("OTTO_GEMINI_TTS_MODEL", "").strip()
+    if env_tts_m:
+        cfg["gemini_tts_model"] = env_tts_m
+    if "bot_name" not in _RUNTIME_OVERRIDES:
+        env_bot = os.environ.get("OTTO_BOT_NAME", "").strip()
+        if env_bot:
+            cfg["bot_name"] = _clean_name_str(env_bot, "Otto")
+    if "owner_name" not in _RUNTIME_OVERRIDES:
+        env_owner = os.environ.get("OTTO_OWNER_NAME", "").strip()
+        if env_owner:
+            cfg["owner_name"] = _clean_name_str(env_owner, "anh Phong")
+    if "voice_preset" not in _RUNTIME_OVERRIDES:
+        env_vp = os.environ.get("OTTO_VOICE_PRESET", "").strip().lower()
+        if env_vp in VOICE_PRESETS:
+            spec = VOICE_PRESETS[env_vp]
+            cfg["voice_preset"] = env_vp
+            cfg["tts_provider"] = spec["tts_provider"]
+            cfg["pitch_ratio"] = float(spec.get("pitch_ratio", 1.0))
+            if "gemini_tts_voice" in spec:
+                cfg["gemini_tts_voice"] = spec["gemini_tts_voice"]
+    if "voice_style" not in _RUNTIME_OVERRIDES:
+        env_vs = os.environ.get("OTTO_VOICE_STYLE", "").strip().lower()
+        if env_vs in VOICE_STYLES:
+            cfg["voice_style"] = env_vs
+    ext = cfg["external_tts"]
+    if not ext.get("api_key"):
+        el_k = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+        ex_k = os.environ.get("EXTERNAL_TTS_KEY", "").strip()
+        if el_k:
+            ext["provider"] = "elevenlabs"
+            ext["api_key"] = el_k
+            ext["enabled"] = True
+        elif ex_k:
+            ext["api_key"] = ex_k
+    if not ext.get("voice_id"):
+        el_v = os.environ.get("ELEVENLABS_VOICE_ID", "").strip() or os.environ.get("EXTERNAL_TTS_VOICE", "").strip()
+        if el_v:
+            ext["voice_id"] = el_v
+            ext["enabled"] = True
+    if not ext.get("url"):
+        ex_u = os.environ.get("EXTERNAL_TTS_URL", "").strip()
+        if ex_u:
+            ext["provider"] = "openai_compat"
+            ext["url"] = ex_u
+            ext["enabled"] = True
     if not cfg.get("lan_ip") or str(cfg.get("lan_ip")).lower() == "auto":
         cfg["lan_ip"] = _detect_lan_ip()
     return cfg
@@ -521,25 +793,49 @@ def pcm16_to_wav_bytes(pcm: np.ndarray, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-STREAM_SYS_PROMPT = (
-    "Bạn là Otto, robot để bàn của anh Phong: lanh lợi, dí dỏm, nói chuyện 1:1 như chiến hữu thân thiết, KHÔNG lên lớp đạo đức. "
-    "Song ngữ Việt-Anh: nói tiếng Việt đáp tiếng Việt, nói tiếng Anh đáp tiếng Anh. "
-    "Trả lời thật ngắn gọn 1-2 câu tự nhiên để phát loa ngay, KHÔNG dùng markdown/dấu sao/emoji.\n"
-    "Nếu bị chửi/cà khịa: không giáo điều, xoay vòng diễn hài bằng 1 trong 6 cảm xúc: "
-    "furious (nổi quạu dậm chân), sulk (dỗi phồng má), dead (giả xỉu X_X), smug (khịa lại), scared (sợ xin tha), pleading (mắt cún).\n"
-    "Nếu âm thanh chỉ là tiếng ồn nền/quạt/không rõ lời người nói với Otto: CHỈ xuất đúng [IGNORE].\n"
-    "Nếu là lời người nói, dòng 1 LUÔN ghi đúng 1 thẻ meta, dòng 2 viết thẳng câu trả lời:\n"
-    "[emo=happy lang=vi]\n"
-    "Các khóa tùy chọn chỉ thêm vào thẻ khi người nói yêu cầu: "
-    "act=hiphop|robot_pop|salsa|disco|party|headbang|victory|spin_groove|moonwalk|swing|wave|greeting|shy|sit|hands_up|stop|home, "
-    "music=<tên_bài_hoặc_stop>, vol=<0..100|+15|-15>, dance=on|off, voice=turbo|nam|cute|puck|charon|aoede|kore|zephyr, "
-    "alarm=<HH:MM|off|stop|test|preview>, tone=<radar|morning|bell|cyber|siren>, "
-    "walkie=dad wmsg=<tóm_tắt_lời_nhắn> (khi bé hoặc người nhà bảo nhắn cho bố / gửi tin cho bố / bảo bố Phong), "
-    "end=1 (khi bảo nghe nhạc tiếp/tắt mic/tạm biệt).\n"
-    "QUAN TRỌNG: Khi người nói bảo tắt nhạc / dừng nhạc / dừng phát nhạc / ngừng hát / dừng lại / tắt đi -> "
-    "LUÔN ghi chính xác: [emo=neutral lang=vi act=stop music=__stop__]\n"
-    "Giá trị emo hợp lệ: neutral,happy,laughing,loving,sad,crying,angry,furious,sulk,dead,smug,scared,pleading,cool,winking,surprised,thinking,sleepy,confused,confident."
-)
+def build_stream_sys_prompt(cfg: dict[str, Any] | None = None) -> str:
+    bot_name, owner_name = get_identity(cfg)
+    return (
+        f"Bạn là {bot_name}, robot để bàn thông minh của {owner_name}: lanh lợi, dí dỏm, nói chuyện 1:1 như chiến hữu thân thiết, KHÔNG lên lớp đạo đức. "
+        f"Luôn xưng là em hoặc {bot_name}, gọi chủ nhân là {owner_name}. "
+        "Song ngữ Việt-Anh: nói tiếng Việt đáp tiếng Việt, nói tiếng Anh đáp tiếng Anh. "
+        "Trả lời thật ngắn gọn 1-2 câu tự nhiên để phát loa ngay, KHÔNG dùng markdown/dấu sao/emoji.\n"
+        "Nếu bị chửi/cà khịa: không giáo điều, xoay vòng diễn hài bằng 1 trong 6 cảm xúc: "
+        "furious (nổi quạu dậm chân), sulk (dỗi phồng má), dead (giả xỉu X_X), smug (khịa lại), scared (sợ xin tha), pleading (mắt cún).\n"
+        f"Nếu âm thanh chỉ là tiếng ồn nền/quạt/tiếng click/không có lời người nói với {bot_name}: CHỈ xuất đúng [IGNORE].\n"
+        "Nếu là lời người nói, dòng 1 LUÔN ghi đúng 1 thẻ meta trong dấu [...], dòng 2 viết thẳng câu trả lời nói ra loa.\n"
+        "QUY TẮC BẮT LỆNH TUYỆT ĐỐI: Mọi yêu cầu điều khiển PHẢI gắn đúng khóa lệnh vào dòng 1, KHÔNG chỉ hứa suông bằng lời:\n"
+        "- Luôn có: emo=<cảm xúc> lang=vi|en u=<tóm tắt 2-10 từ lời người nói>\n"
+        "- Di chuyển & hành động: act=walk|turn|jump|swing|moonwalk|bend|shake_leg|updown|hands_up|hands_down|wave|greeting|shy|sit|showcase|windmill|fitness|magic_circle|hiphop|robot_pop|salsa|disco|party|headbang|victory|spin_groove|custom1|custom2|custom3|sleep_pose|home|stop, dir=1|-1 (tiến/trái=1, lùi/phải=-1), steps=<1..8>\n"
+        "- Nhạc: music=<tên bài hát | __stop__ | __pause__ | __resume__ | __seek__:+15 | __seek__:-15>\n"
+        "- Âm lượng & độ sáng: vol=<0..100|+15|-15>, bright=<10..100|+20|-20>\n"
+        "- Màn hình & Pomodoro & Ngủ: hud=face|clock|pomo, pomo=start|pause|reset|min:25, sleep=on|off, dance=on|off\n"
+        "- Đổi giọng & phong cách AI bắt chước: voice=turbo|nam|cute|puck|charon|aoede|kore|zephyr|hoaimy_hd|namminh_hd|external, style=natural|southern|northern|mc|kid|whisper|story|roast|robot|<mô tả phong cách>\n"
+        "- Báo thức: alarm=<HH:MM|off|stop|test|preview>, tone=radar|morning|bell|cyber|siren\n"
+        f"- Đổi tên bot hoặc chủ nhân: botname=<tên mới của bot>, owner=<tên mới của chủ nhân>\n"
+        f"- Nhắn tin thoại gia đình: walkie=dad wmsg=<tóm tắt lời nhắn> (khi bé/người nhà bảo nhắn cho {owner_name} / nhắn cho bố)\n"
+        "- Kết thúc: end=1 (khi bảo tắt mic/tạm biệt/nghe nhạc tiếp)\n"
+        "VÍ DỤ CHUẨN:\n"
+        "1) Người nói 'đi tiến lên đi':\n"
+        "[emo=happy lang=vi act=walk dir=1 steps=3 u=đi tiến lên đi]\n"
+        f"Ok {owner_name}, em tiến lên ngay đây!\n"
+        "2) Người nói 'quay sang phải rồi vẫy tay':\n"
+        "[emo=happy lang=vi act=turn dir=-1 steps=3 u=quay sang phải]\n"
+        "Em quay sang phải liền nè!\n"
+        "3) Người nói 'tắt nhạc đi' hoặc 'dừng lại':\n"
+        "[emo=neutral lang=vi act=stop music=__stop__ u=tắt nhạc dừng lại]\n"
+        "Em tắt nhạc và đứng yên về màn hình chính rồi nhé!\n"
+        "4) Người nói 'đổi tên em thành Misa và gọi anh là sếp Tuấn':\n"
+        "[emo=loving lang=vi botname=Misa owner=sếp Tuấn u=đổi tên thành Misa gọi là sếp Tuấn]\n"
+        "Dạ rõ sếp Tuấn, từ giờ em là Misa phục vụ sếp hết mình luôn!\n"
+        "5) Người nói 'đổi sang giọng miền Nam ngọt ngào':\n"
+        "[emo=loving lang=vi voice=aoede style=southern u=đổi sang giọng miền Nam ngọt ngào]\n"
+        f"Dạ em đổi sang giọng miền Nam ngọt ngào liền nè {owner_name} ơi!\n"
+        "Giá trị emo hợp lệ: neutral,happy,laughing,loving,sad,crying,angry,furious,sulk,dead,smug,scared,pleading,cool,winking,surprised,thinking,sleepy,confused,confident."
+    )
+
+
+STREAM_SYS_PROMPT = build_stream_sys_prompt(DEFAULT_CONFIG)
 
 
 MUSIC_STOP_TOKENS = {
@@ -547,6 +843,29 @@ MUSIC_STOP_TOKENS = {
     "stop_music", "stop music", "tat", "tắt", "dung", "dừng", "ngung", "ngừng",
     "tat nhac", "tắt nhạc", "dung nhac", "dừng nhạc", "dừng phát nhạc", "tắt phát nhạc",
 }
+
+MUSIC_PAUSE_TOKENS = {
+    "__pause__", "tam dung", "tạm dừng", "tam ngung", "tạm ngừng", "pause_music",
+}
+
+MUSIC_RESUME_TOKENS = {
+    "__resume__", "resume", "continue", "phat tiep", "phát tiếp", "tiep tuc", "tiếp tục", "nghe tiep", "nghe tiếp",
+}
+
+
+def normalize_action_cmd(raw_val: str, raw_dir: int = 1) -> tuple[str, int]:
+    cleaned = re.sub(r"[\s\-]+", "_", (raw_val or "").strip().lower().strip('"').strip("'"))
+    if not cleaned:
+        return "", raw_dir
+    if cleaned in ACTION_ALIASES:
+        act, d = ACTION_ALIASES[cleaned]
+        return act, (raw_dir if raw_dir in (-1, 1) and cleaned not in ACTION_ALIASES else d)
+    if cleaned in VALID_ACTIONS:
+        return cleaned, (raw_dir if raw_dir in (-1, 1) else 1)
+    for k, (act, d) in ACTION_ALIASES.items():
+        if k in cleaned:
+            return act, d
+    return "", raw_dir
 
 
 def normalize_music_cmd(val: str) -> str:
@@ -556,31 +875,252 @@ def normalize_music_cmd(val: str) -> str:
     low = cleaned.lower().strip("_ ").strip()
     if cleaned.lower() in MUSIC_STOP_TOKENS or low in MUSIC_STOP_TOKENS:
         return "__stop__"
+    if cleaned.lower() in MUSIC_PAUSE_TOKENS or low in MUSIC_PAUSE_TOKENS:
+        return "__pause__"
+    if cleaned.lower() in MUSIC_RESUME_TOKENS or low in MUSIC_RESUME_TOKENS:
+        return "__resume__"
+    if cleaned.lower().startswith("__seek__:"):
+        return cleaned
     return cleaned
 
 
-def infer_stop_music_intent(meta: dict[str, Any], reply_text: str) -> None:
+def normalize_voice_cmd(val: str) -> str:
+    low = (val or "").strip().lower().strip('"').strip("'")
+    if not low:
+        return ""
+    if low in VOICE_PRESETS:
+        return "turbo" if low == "hoaimy" else ("nam" if low == "namminh" else low)
+    if "eleven" in low or "ngoài" in low or "ngoai" in low or "clone" in low or "custom" in low:
+        return "external"
+    if "hoài my" in low or "hoai my" in low or "edge nữ" in low or "edge nu" in low:
+        return "hoaimy_hd"
+    if "nam minh" in low or "edge nam" in low:
+        return "namminh_hd"
+    if "puck" in low:
+        return "puck"
+    if "charon" in low:
+        return "charon"
+    if "aoede" in low:
+        return "aoede"
+    if "kore" in low:
+        return "kore"
+    if "zephyr" in low:
+        return "zephyr"
+    if "cute" in low or "trẻ con" in low or "robot" in low:
+        return "cute"
+    if "nam" in low or "trầm" in low or "tram" in low or "male" in low:
+        return "puck" if "ai" in low or "gemini" in low else "nam"
+    if "nữ" in low or "nu" in low or "female" in low:
+        return "aoede" if "ai" in low or "gemini" in low else "turbo"
+    return ""
+
+
+def normalize_style_cmd(val: str) -> str:
+    raw = (val or "").strip().strip('"').strip("'")
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low in VOICE_STYLES:
+        return low
+    if "miền nam" in low or "mien nam" in low or "sài gòn" in low or "sai gon" in low or "ngọt" in low:
+        return "southern"
+    if "hà nội" in low or "ha noi" in low or "miền bắc" in low or "mien bac" in low:
+        return "northern"
+    if "mc" in low or "sôi động" in low or "soi dong" in low or "hoạt náo" in low:
+        return "mc"
+    if "trẻ con" in low or "tre con" in low or "em bé" in low or "tinh nghịch" in low:
+        return "kid"
+    if "thì thầm" in low or "thi tham" in low or "êm dịu" in low or "nhẹ nhàng" in low:
+        return "whisper"
+    if "kể chuyện" in low or "ke chuyen" in low or "cổ tích" in low:
+        return "story"
+    if "cà khịa" in low or "ca khia" in low or "lầy" in low:
+        return "roast"
+    if "robot" in low or "sci-fi" in low:
+        return "robot"
+    if "tự nhiên" in low or "bình thường" in low or "mặc định" in low:
+        return "natural"
+    return raw[:160]
+
+
+def infer_command_fallbacks(meta: dict[str, Any], reply_text: str) -> None:
+    u_txt = (meta.get("u") or "").strip()
+    u_low = u_txt.lower()
+    r_low = (reply_text or "").lower()
+    combined = f"{u_low} | {r_low}"
+
     if meta.get("music") == "__stop__":
         if not meta.get("action"):
             meta["action"] = "stop"
-        return
-    if meta.get("music"):
-        return
-    low = (reply_text or "").lower()
-    stop_phrases = (
-        "tắt nhạc", "dừng nhạc", "dừng phát nhạc", "ngừng phát nhạc", "ngừng nhạc",
-        "tắt phát nhạc", "đã dừng phát", "đã tắt bài", "stop music", "stopped the music",
-        "turned off the music", "paused the music",
-    )
-    if any(p in low for p in stop_phrases):
-        meta["music"] = "__stop__"
-        meta["action"] = "stop"
-    elif meta.get("action") == "stop":
-        st = CLOUD_STATUS_HOOK() if CLOUD_STATUS_HOOK is not None else None
-        if isinstance(st, dict):
-            mu = st.get("music") or {}
-            if mu.get("playing") or mu.get("paused") or st.get("music_paused"):
-                meta["music"] = "__stop__"
+    elif not meta.get("music"):
+        stop_phrases = (
+            "tắt nhạc", "dừng nhạc", "dừng phát nhạc", "ngừng phát nhạc", "ngừng nhạc",
+            "tắt phát nhạc", "đã dừng phát", "đã tắt bài", "stop music", "stopped the music",
+            "turned off the music", "paused the music",
+        )
+        if any(p in combined for p in stop_phrases):
+            meta["music"] = "__stop__"
+            meta["action"] = "stop"
+        elif any(p in u_low for p in ("tạm dừng nhạc", "tạm ngừng nhạc", "pause nhạc", "pause music")):
+            meta["music"] = "__pause__"
+        elif any(p in u_low for p in ("phát tiếp", "nghe tiếp", "tiếp tục nhạc", "resume music")):
+            meta["music"] = "__resume__"
+        elif any(p in u_low for p in ("tua tới", "tua lên", "tua tiếp", "tua nhanh", "skip forward")):
+            meta["music"] = "__seek__:+15"
+        elif any(p in u_low for p in ("tua lùi", "tua lại", "lùi bài", "skip back")):
+            meta["music"] = "__seek__:-15"
+        elif meta.get("action") == "stop":
+            st = CLOUD_STATUS_HOOK() if CLOUD_STATUS_HOOK is not None else None
+            if isinstance(st, dict):
+                mu = st.get("music") or {}
+                if mu.get("playing") or mu.get("paused") or st.get("music_paused"):
+                    meta["music"] = "__stop__"
+
+    if not meta.get("action") and u_low:
+        if any(p in u_low for p in ("đi lùi", "lùi lại", "lùi xuống", "step back", "walk back")):
+            meta["action"] = "walk"
+            meta["action_dir"] = -1
+        elif any(p in u_low for p in ("tiến lên", "đi tới", "đi thẳng", "đi lên", "bước tới", "walk forward")):
+            meta["action"] = "walk"
+            meta["action_dir"] = 1
+        elif any(p in u_low for p in ("quay trái", "rẽ trái", "xoay trái", "turn left")):
+            meta["action"] = "turn"
+            meta["action_dir"] = 1
+        elif any(p in u_low for p in ("quay phải", "rẽ phải", "xoay phải", "turn right")):
+            meta["action"] = "turn"
+            meta["action_dir"] = -1
+        elif any(p in u_low for p in ("vẫy tay", "chào đi", "wave hand")):
+            meta["action"] = "wave"
+        elif any(p in u_low for p in ("ngồi xuống", "ngồi bệt", "ngồi đi", "sit down")):
+            meta["action"] = "sit"
+        elif any(p in u_low for p in ("đứng lên", "đứng thẳng", "đứng chuẩn", "về vị trí", "stand up")):
+            meta["action"] = "home"
+        elif any(p in u_low for p in ("giơ tay", "dơ tay", "hands up")):
+            meta["action"] = "hands_up"
+        elif any(p in u_low for p in ("hạ tay", "bỏ tay xuống", "hands down")):
+            meta["action"] = "hands_down"
+        elif any(p in u_low for p in ("nhảy bài 1", "bài số 1", "slot 1")):
+            meta["action"] = "custom1"
+        elif any(p in u_low for p in ("nhảy bài 2", "bài số 2", "slot 2")):
+            meta["action"] = "custom2"
+        elif any(p in u_low for p in ("nhảy bài 3", "bài số 3", "slot 3")):
+            meta["action"] = "custom3"
+        elif "hiphop" in u_low or "hip hop" in u_low:
+            meta["action"] = "hiphop"
+        elif "moonwalk" in u_low:
+            meta["action"] = "moonwalk"
+        elif "salsa" in u_low:
+            meta["action"] = "salsa"
+        elif "disco" in u_low:
+            meta["action"] = "disco"
+        elif "headbang" in u_low or "nhảy rock" in u_low:
+            meta["action"] = "headbang"
+        elif any(p in u_low for p in ("biểu diễn", "múa đi", "showcase")):
+            meta["action"] = "showcase"
+        elif any(p in u_low for p in ("nhảy đi", "nhảy một bài", "quẩy lên", "dance for me")):
+            meta["action"] = "hiphop"
+        elif any(p in u_low for p in ("đứng yên", "dừng lại", "ngừng cử động")):
+            meta["action"] = "stop"
+
+    if meta.get("volume", -1) < 0 and meta.get("volume_delta", 0) == 0 and u_low:
+        m_vol = re.search(r"(?:âm lượng|am luong|loa|volume)\s*(?:lên|xuống|về|thành|mức)?\s*(\d{1,3})", u_low)
+        if m_vol:
+            meta["volume"] = max(0, min(100, int(m_vol.group(1))))
+        elif any(p in u_low for p in ("tắt tiếng", "im lặng", "mute")):
+            meta["volume"] = 0
+        elif any(p in u_low for p in ("to lên", "tăng âm", "lớn tiếng", "nói to lên", "volume up", "louder")):
+            meta["volume_delta"] = 15
+        elif any(p in u_low for p in ("nhỏ lại", "giảm âm", "bé lại", "nhỏ tiếng", "volume down", "quieter")):
+            meta["volume_delta"] = -15
+
+    if meta.get("brightness", -1) < 0 and meta.get("brightness_delta", 0) == 0 and u_low:
+        m_br = re.search(r"(?:độ sáng|do sang|màn hình sáng|brightness)\s*(?:lên|xuống|về|thành)?\s*(\d{1,3})", u_low)
+        if m_br:
+            meta["brightness"] = max(10, min(100, int(m_br.group(1))))
+        elif any(p in u_low for p in ("tăng độ sáng", "sáng màn hình lên", "sáng hơn")):
+            meta["brightness_delta"] = 20
+        elif any(p in u_low for p in ("giảm độ sáng", "tối màn hình lại", "tối hơn")):
+            meta["brightness_delta"] = -20
+
+    if not meta.get("hud") and u_low:
+        if any(p in u_low for p in ("hiện đồng hồ", "mở đồng hồ", "xem thời tiết", "màn hình thời tiết", "hiện giờ")):
+            meta["hud"] = "clock"
+        elif any(p in u_low for p in ("mở pomodoro", "màn hình pomodoro", "bật đồng hồ tập trung")):
+            meta["hud"] = "pomo"
+        elif any(p in u_low for p in ("hiện mặt", "màn hình mặt", "mặt emo", "về trang đầu", "màn hình chính")):
+            meta["hud"] = "face"
+
+    if not meta.get("pomo") and u_low:
+        m_pm = re.search(r"pomodoro\s*(\d{1,2})\s*(?:phút|phut|min)", u_low)
+        if m_pm:
+            meta["pomo"] = f"start:{max(1, min(90, int(m_pm.group(1))))}"
+        elif any(p in u_low for p in ("bắt đầu pomodoro", "bật pomodoro", "chạy pomodoro", "start pomodoro")):
+            meta["pomo"] = "start"
+        elif any(p in u_low for p in ("tạm dừng pomodoro", "dừng pomodoro", "pause pomodoro")):
+            meta["pomo"] = "pause"
+        elif any(p in u_low for p in ("đặt lại pomodoro", "reset pomodoro")):
+            meta["pomo"] = "reset"
+
+    if not meta.get("sleep") and u_low:
+        if any(p in u_low for p in ("chế độ ngủ", "bật chế độ ngủ", "đi ngủ đi", "sleep mode on")):
+            meta["sleep"] = "on"
+        elif any(p in u_low for p in ("tắt chế độ ngủ", "thức dậy đi", "dậy đi", "wake up")):
+            meta["sleep"] = "off"
+
+    if not meta.get("auto_dance") and u_low:
+        if any(p in u_low for p in ("dừng nhảy", "đừng nhảy", "tắt nhảy", "không nhảy khi hát", "stop dancing")):
+            meta["auto_dance"] = "off"
+        elif any(p in u_low for p in ("bật nhảy", "tự nhảy khi hát", "nhảy theo nhạc")):
+            meta["auto_dance"] = "on"
+
+    if not meta.get("bot_name") and u_txt:
+        m_bn = re.search(
+            r"(?:đổi tên|đặt tên|gọi tên)\s+(?:em|mày|bot|robot|otto|bạn|cậu)?\s*(?:là|thành|sang)\s+([^\.,!?;]+)",
+            u_txt,
+            re.IGNORECASE,
+        )
+        if m_bn:
+            cand = re.split(r"\b(?:và|va|nhé|nhe|nha|đi|di|rồi|roi|gọi anh|gọi tôi)\b", m_bn.group(1), maxsplit=1, flags=re.IGNORECASE)[0]
+            cand = _clean_name_str(cand, "")
+            if cand:
+                meta["bot_name"] = cand
+
+    if not meta.get("owner_name") and u_txt:
+        m_on = re.search(
+            r"(?:gọi|xưng hô với)\s+(?:anh|tôi|tao|mình|chị|em|chủ nhân)\s*(?:là|thành)\s+([^\.,!?;]+)",
+            u_txt,
+            re.IGNORECASE,
+        )
+        if m_on:
+            cand = re.split(r"\b(?:nhé|nhe|nha|đi|di|nhớ|nho)\b", m_on.group(1), maxsplit=1, flags=re.IGNORECASE)[0]
+            cand = _clean_name_str(cand, "")
+            if cand:
+                meta["owner_name"] = cand
+
+    if not meta.get("style") and u_low:
+        if any(p in u_low for p in ("giọng miền nam", "nói giọng nam bộ", "giọng sài gòn", "bắt chước miền nam")):
+            meta["style"] = "southern"
+        elif any(p in u_low for p in ("giọng hà nội", "giọng miền bắc")):
+            meta["style"] = "northern"
+        elif any(p in u_low for p in ("giọng mc", "nói như mc", "giọng hoạt náo")):
+            meta["style"] = "mc"
+        elif any(p in u_low for p in ("giọng trẻ con", "giọng em bé", "giả giọng bé")):
+            meta["style"] = "kid"
+        elif any(p in u_low for p in ("nói thì thầm", "giọng thì thầm", "nói nhỏ nhẹ")):
+            meta["style"] = "whisper"
+        elif any(p in u_low for p in ("giọng kể chuyện", "kể chuyện cổ tích")):
+            meta["style"] = "story"
+        elif any(p in u_low for p in ("giọng cà khịa", "giọng lầy")):
+            meta["style"] = "roast"
+        elif any(p in u_low for p in ("giọng robot", "giả giọng robot")):
+            meta["style"] = "robot"
+        if meta.get("style") and not meta.get("voice"):
+            cfg_cur = load_config()
+            if cfg_cur.get("tts_provider") != "gemini":
+                meta["voice"] = "aoede" if meta["style"] in ("southern", "northern", "whisper", "story", "kid") else "puck"
+
+
+infer_stop_music_intent = infer_command_fallbacks
 
 
 def parse_stream_meta(header_line: str) -> dict[str, Any]:
@@ -588,15 +1128,26 @@ def parse_stream_meta(header_line: str) -> dict[str, Any]:
         "emotion": "happy",
         "lang": "vi",
         "action": "",
+        "action_dir": 1,
+        "steps": 0,
         "music": "",
         "volume": -1,
         "volume_delta": 0,
+        "brightness": -1,
+        "brightness_delta": 0,
+        "hud": "",
+        "pomo": "",
+        "sleep": "",
         "auto_dance": "",
         "voice": "",
+        "style": "",
         "alarm": "",
         "alarm_tone": "",
+        "bot_name": "",
+        "owner_name": "",
         "walkie": "",
         "walkie_msg": "",
+        "u": "",
         "end_chat": False,
         "ignore": False,
     }
@@ -606,11 +1157,14 @@ def parse_stream_meta(header_line: str) -> dict[str, Any]:
         return meta
     m = re.search(r"\[([^\]]+)\]", raw)
     body = m.group(1) if m else raw
+    keys_pat = "emo|lang|act|dir|steps|music|vol|bright|hud|pomo|sleep|dance|voice|style|alarm|tone|botname|owner|walkie|wmsg|u|end"
     kv_re = re.compile(
-        r"\b(emo|lang|act|music|vol|dance|voice|alarm|tone|walkie|wmsg|end)\s*=\s*([^\]]+?)"
-        r"(?=\s+\b(?:emo|lang|act|music|vol|dance|voice|alarm|tone|walkie|wmsg|end)\s*=|$)",
+        rf"\b({keys_pat})\s*=\s*([^\]]+?)"
+        rf"(?=\s+\b(?:{keys_pat})\s*=|$)",
         re.IGNORECASE,
     )
+    raw_act = ""
+    explicit_dir: int | None = None
     for km in kv_re.finditer(body):
         k = km.group(1).lower()
         val = km.group(2).strip().strip('"').strip("'")
@@ -621,9 +1175,22 @@ def parse_stream_meta(header_line: str) -> dict[str, Any]:
         elif k == "lang":
             meta["lang"] = "en" if val.lower().startswith("en") else "vi"
         elif k == "act":
-            av_s = val.lower()
-            if av_s in VALID_ACTIONS:
-                meta["action"] = av_s
+            raw_act = val
+        elif k == "dir":
+            try:
+                d_int = int(val)
+                explicit_dir = -1 if d_int < 0 else 1
+            except ValueError:
+                dv = val.lower()
+                if dv in ("bwd", "back", "backward", "right", "lui", "phai", "lùi", "phải"):
+                    explicit_dir = -1
+                else:
+                    explicit_dir = 1
+        elif k == "steps":
+            try:
+                meta["steps"] = max(1, min(10, int(val)))
+            except ValueError:
+                pass
         elif k == "music":
             meta["music"] = normalize_music_cmd(val)
         elif k == "vol":
@@ -634,26 +1201,71 @@ def parse_stream_meta(header_line: str) -> dict[str, Any]:
                     meta["volume"] = max(0, min(100, int(val)))
             except ValueError:
                 pass
+        elif k == "bright":
+            try:
+                if val.startswith("+") or val.startswith("-"):
+                    meta["brightness_delta"] = int(val)
+                else:
+                    meta["brightness"] = max(10, min(100, int(val)))
+            except ValueError:
+                pass
+        elif k == "hud":
+            hv = val.lower()
+            if hv in ("face", "0", "emo", "home"):
+                meta["hud"] = "face"
+            elif hv in ("clock", "weather", "1", "time"):
+                meta["hud"] = "clock"
+            elif hv in ("pomo", "pomodoro", "2"):
+                meta["hud"] = "pomo"
+        elif k == "pomo":
+            pv = val.lower().strip()
+            if pv in ("start", "pause", "reset") or pv.startswith("start:") or pv.startswith("min:"):
+                meta["pomo"] = pv
+        elif k == "sleep":
+            sv = val.lower().strip()
+            if sv in ("on", "off", "1", "0", "true", "false"):
+                meta["sleep"] = "on" if sv in ("on", "1", "true") else "off"
         elif k == "dance":
             dv = val.lower()
             if dv in ("on", "off"):
                 meta["auto_dance"] = dv
         elif k == "voice":
-            vv = val.lower()
-            if vv in VOICE_PRESETS:
+            vv = normalize_voice_cmd(val)
+            if vv:
                 meta["voice"] = vv
+        elif k == "style":
+            st_v = normalize_style_cmd(val)
+            if st_v:
+                meta["style"] = st_v
         elif k == "alarm":
             meta["alarm"] = val.lower().strip()
         elif k == "tone":
             tv = val.lower().strip()
             if tv in VALID_ALARM_TONES:
                 meta["alarm_tone"] = tv
+        elif k == "botname":
+            bn = _clean_name_str(val, "")
+            if bn:
+                meta["bot_name"] = bn
+        elif k == "owner":
+            on = _clean_name_str(val, "")
+            if on:
+                meta["owner_name"] = on
         elif k == "walkie":
             meta["walkie"] = val.lower().strip()
         elif k == "wmsg":
             meta["walkie_msg"] = val.strip()[:220]
+        elif k == "u":
+            meta["u"] = val.strip()[:160]
         elif k == "end":
             meta["end_chat"] = val.lower() in ("1", "true", "yes")
+    if raw_act:
+        act_name, act_dir = normalize_action_cmd(raw_act, explicit_dir if explicit_dir is not None else 1)
+        if act_name:
+            meta["action"] = act_name
+            meta["action_dir"] = explicit_dir if explicit_dir is not None else act_dir
+    elif explicit_dir is not None:
+        meta["action_dir"] = explicit_dir
     return meta
 
 
@@ -699,11 +1311,11 @@ async def stream_gemini_audio_brain(
     )
 
     payload = {
-        "systemInstruction": {"parts": [{"text": STREAM_SYS_PROMPT}]},
+        "systemInstruction": {"parts": [{"text": build_stream_sys_prompt(cfg)}]},
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.72,
-            "maxOutputTokens": 180,
+            "temperature": 0.55,
+            "maxOutputTokens": 220,
             "thinkingConfig": {"thinkingLevel": "minimal"},
         },
     }
@@ -966,21 +1578,38 @@ async def call_gemini_audio_brain(
     }
 
 
+def _resolve_style_prompt(cfg: dict[str, Any]) -> str:
+    st_k = str(cfg.get("voice_style", "natural") or "natural").lower().strip()
+    custom = str(cfg.get("voice_style_custom", "") or "").strip()
+    if st_k == "custom" and custom:
+        return custom
+    if st_k in VOICE_STYLES and VOICE_STYLES[st_k][1]:
+        return VOICE_STYLES[st_k][1]
+    if custom:
+        return custom
+    return VOICE_STYLES["natural"][1]
+
+
 async def synthesize_gemini_tts_pcm(
     session: aiohttp.ClientSession,
     cfg: dict[str, Any],
     text: str,
-) -> np.ndarray | None:
+) -> tuple[np.ndarray | None, str]:
     api_key = cfg.get("gemini_api_key", "").strip()
     if not api_key or "FakeKey" in api_key:
-        return None
-    model = cfg.get("gemini_tts_model", "gemini-3.8-flash-lite-tts")
-    if model == "gemini-2.5-flash-preview-tts":
-        model = "gemini-3.8-flash-lite-tts"
+        return None, ""
+    raw_model = str(cfg.get("gemini_tts_model", "gemini-3.8-flash-tts") or "").strip()
+    if not raw_model or raw_model == "gemini-3.8-flash-lite-tts":
+        raw_model = "gemini-3.8-flash-tts"
+    candidates = [raw_model]
+    for fb in ("gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts", "gemini-3.1-flash-tts-preview"):
+        if fb not in candidates:
+            candidates.append(fb)
     voice = cfg.get("gemini_tts_voice", "Puck")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    style_prompt = _resolve_style_prompt(cfg)
+    spoken_in = f"[{style_prompt}] {text}" if style_prompt else text
     payload = {
-        "contents": [{"parts": [{"text": f"Speak naturally and briskly: {text}"}]}],
+        "contents": [{"parts": [{"text": spoken_in}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {
@@ -988,22 +1617,88 @@ async def synthesize_gemini_tts_pcm(
             },
         },
     }
+    for model in candidates:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        try:
+            async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=9.0)) as resp:
+                if resp.status != 200:
+                    body = await resp.text()
+                    log.warning("Gemini TTS %s HTTP %d: %s", model, resp.status, body[:180])
+                    continue
+                data = await resp.json()
+            parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            part = next((p.get("inlineData") for p in parts if isinstance(p, dict) and p.get("inlineData")), None)
+            if not part or not part.get("data"):
+                continue
+            raw = base64.b64decode(part["data"])
+            mime = str(part.get("mimeType", "audio/L16;rate=24000")).lower()
+            if "l16" in mime or "pcm" in mime:
+                arr = np.frombuffer(raw, dtype=np.int16).copy()
+            else:
+                arr = await asyncio.to_thread(decode_audio_bytes_to_pcm, raw, 24000)
+            if arr.size > 0:
+                return arr, model
+        except Exception as exc:
+            log.warning("Gemini TTS %s failed (%s)", model, exc)
+            continue
+    return None, ""
+
+
+async def synthesize_external_tts_pcm(
+    session: aiohttp.ClientSession,
+    cfg: dict[str, Any],
+    text: str,
+) -> tuple[np.ndarray | None, str]:
+    ext = cfg.get("external_tts")
+    if not isinstance(ext, dict):
+        return None, ""
+    provider = str(ext.get("provider", "elevenlabs") or "elevenlabs").lower().strip()
+    api_key = str(ext.get("api_key", "") or "").strip()
+    voice_id = str(ext.get("voice_id", "") or "").strip()
+    url_cfg = str(ext.get("url", "") or "").strip()
+    model = str(ext.get("model", "") or "").strip()
     try:
-        async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=6.5)) as resp:
+        if provider == "elevenlabs":
+            if not api_key or not voice_id:
+                return None, ""
+            el_url = f"https://api.elevenlabs.io/v1/text-to-speech/{urllib.parse.quote(voice_id)}?output_format=mp3_22050_32"
+            el_body = {
+                "text": text,
+                "model_id": model or "eleven_flash_v2_5",
+                "voice_settings": {"stability": 0.45, "similarity_boost": 0.78},
+            }
+            hdrs = {"xi-api-key": api_key, "Content-Type": "application/json", "Accept": "audio/mpeg"}
+            async with session.post(el_url, json=el_body, headers=hdrs, timeout=aiohttp.ClientTimeout(total=10.0)) as resp:
+                if resp.status != 200:
+                    log.warning("ElevenLabs TTS HTTP %d: %s", resp.status, (await resp.text())[:180])
+                    return None, ""
+                raw_audio = await resp.read()
+            arr = await asyncio.to_thread(decode_audio_bytes_to_pcm, raw_audio, 24000)
+            if arr.size > 0:
+                return arr, "elevenlabs"
+            return None, ""
+        if not url_cfg:
+            return None, ""
+        hdrs = {"Content-Type": "application/json"}
+        if api_key:
+            hdrs["Authorization"] = f"Bearer {api_key}"
+        body = {
+            "model": model or "tts-1",
+            "voice": voice_id or "alloy",
+            "input": text,
+            "response_format": "mp3",
+        }
+        async with session.post(url_cfg, json=body, headers=hdrs, timeout=aiohttp.ClientTimeout(total=10.0)) as resp:
             if resp.status != 200:
-                body = await resp.text()
-                log.warning("Gemini TTS HTTP %d: %s", resp.status, body[:200])
-                return None
-            data = await resp.json()
-        part = data["candidates"][0]["content"]["parts"][0]["inlineData"]
-        raw = base64.b64decode(part["data"])
-        mime = str(part.get("mimeType", "audio/L16;rate=24000")).lower()
-        if "l16" in mime or "pcm" in mime:
-            return np.frombuffer(raw, dtype=np.int16).copy()
-        return await asyncio.to_thread(decode_audio_bytes_to_pcm, raw, 24000)
+                log.warning("Custom External TTS HTTP %d: %s", resp.status, (await resp.text())[:180])
+                return None, ""
+            raw_audio = await resp.read()
+        arr = await asyncio.to_thread(decode_audio_bytes_to_pcm, raw_audio, 24000)
+        if arr.size > 0:
+            return arr, "external_custom"
     except Exception as exc:
-        log.warning("Gemini TTS failed (%s), falling back to Google TTS", exc)
-        return None
+        log.warning("External TTS (%s) failed: %s", provider, exc)
+    return None, ""
 
 
 def _split_clauses(text: str, max_len: int = 160) -> list[str]:
@@ -1086,14 +1781,14 @@ async def synthesize_edge_tts_pcm(
         return bytes(mp3)
 
     try:
-        raw_mp3 = await asyncio.wait_for(_run(), timeout=2.2)
+        raw_mp3 = await asyncio.wait_for(_run(), timeout=3.8)
         if not raw_mp3:
-            EDGE_CIRCUIT_OPEN_UNTIL = time.time() + 300.0
+            EDGE_CIRCUIT_OPEN_UNTIL = time.time() + 60.0
             return None
         return await asyncio.to_thread(decode_audio_bytes_to_pcm, raw_mp3, 24000)
     except Exception as exc:
-        EDGE_CIRCUIT_OPEN_UNTIL = time.time() + 300.0
-        log.warning("Edge-TTS failed/timed out (%s) -> circuit open 5m, using instant 0.27s fallback", exc)
+        EDGE_CIRCUIT_OPEN_UNTIL = time.time() + 60.0
+        log.warning("Edge-TTS failed/timed out (%s) -> circuit open 60s, using instant fallback", exc)
         return None
 
 
@@ -1103,22 +1798,56 @@ async def synthesize_speech_pcm(
     text: str,
     lang: str,
 ) -> np.ndarray:
+    global LAST_TTS_ENGINE
     provider = cfg.get("tts_provider", "gtts").lower()
     pitch_ratio = float(cfg.get("pitch_ratio", 1.0))
     pcm: np.ndarray | None = None
-    if provider == "gemini":
-        pcm = await synthesize_gemini_tts_pcm(session, cfg, text)
+    engine = "gtts"
+    if provider == "external":
+        pcm, engine = await synthesize_external_tts_pcm(session, cfg, text)
+        if pcm is None or pcm.size == 0:
+            pcm, engine = await synthesize_gemini_tts_pcm(session, cfg, text)
+    elif provider == "gemini":
+        pcm, engine = await synthesize_gemini_tts_pcm(session, cfg, text)
         if pcm is None or pcm.size == 0:
             v = str(cfg.get("gemini_tts_voice", "")).lower()
-            pitch_ratio = 0.78 if v in ("puck", "charon", "fenrir") else 1.0
+            pitch_ratio = 0.82 if v in ("puck", "charon", "fenrir") else 1.0
     elif provider == "edge":
         pcm = await synthesize_edge_tts_pcm(cfg, text, lang)
+        if pcm is not None and pcm.size > 0:
+            engine = str(cfg.get("edge_voice_vi", "edge"))
+        else:
+            if "NamMinh" in str(cfg.get("edge_voice_vi", "")):
+                pitch_ratio = 0.82
     if pcm is None or pcm.size == 0:
         pcm = await synthesize_gtts_pcm(session, text, lang)
+        engine = "gtts"
     if pcm is None or pcm.size == 0:
         return np.zeros(0, dtype=np.int16)
+    LAST_TTS_ENGINE = engine
     pcm = await asyncio.to_thread(apply_voice_dsp_pcm, pcm, pitch_ratio, 24000)
     return trim_silence_pcm(pcm, 24000)
+
+
+async def synthesize_voice_preview_pcm(
+    session: aiohttp.ClientSession,
+    cfg: dict[str, Any] | None = None,
+    custom_text: str = "",
+) -> tuple[np.ndarray, str, str]:
+    c = cfg if isinstance(cfg, dict) else load_config()
+    bot_name, owner_name = get_identity(c)
+    cur = c.get("voice_preset", "turbo")
+    label = VOICE_PRESETS.get(cur, {}).get("label", cur).split("(")[0].strip()
+    st_k = str(c.get("voice_style", "natural") or "natural")
+    style_lbl = VOICE_STYLES.get(st_k, ("", ""))[0] if st_k != "natural" else ""
+    if custom_text:
+        sample = custom_text
+    elif c.get("tts_provider") == "gemini" and style_lbl and st_k != "custom":
+        sample = f"Chào {owner_name}, em {bot_name} đã đổi sang giọng {label} phong cách {style_lbl} rồi nhé!"
+    else:
+        sample = f"Chào {owner_name}, em {bot_name} đã đổi sang giọng {label} rồi nhé!"
+    pcm = await synthesize_speech_pcm(session, c, sample, "vi")
+    return pcm, LAST_TTS_ENGINE, sample
 
 
 async def synthesize_speech_opus(
@@ -1135,6 +1864,7 @@ async def synthesize_speech_opus(
 
 async def handle_health(request: web.Request) -> web.Response:
     cfg = load_config()
+    bot_name, owner_name = get_identity(cfg)
     has_key = bool(cfg.get("gemini_api_key", "").strip()) and "FakeKey" not in cfg.get("gemini_api_key", "")
     return web.json_response(
         {
@@ -1145,10 +1875,14 @@ async def handle_health(request: web.Request) -> web.Response:
             "port": cfg["port"],
             "gemini_key_configured": has_key,
             "llm_model": cfg["llm_model"],
-            "voice_preset": cfg.get("voice_preset", "hoaimy"),
+            "voice_preset": cfg.get("voice_preset", "turbo"),
+            "voice_style": cfg.get("voice_style", "natural"),
+            "bot_name": bot_name,
+            "owner_name": owner_name,
             "tts_provider": cfg["tts_provider"],
             "edge_voice_vi": cfg.get("edge_voice_vi", "vi-VN-HoaiMyNeural"),
             "gemini_tts_voice": cfg["gemini_tts_voice"],
+            "last_tts_engine": LAST_TTS_ENGINE,
             "mic_state": MIC_STATE["state"],
             "mic_updated_at": round(MIC_STATE["updated_at"], 2),
         },
@@ -1189,6 +1923,7 @@ async def handle_brain_options(_request: web.Request) -> web.Response:
 
 def _build_public_brain_status() -> dict[str, Any]:
     cfg = load_config()
+    bot_name, owner_name = get_identity(cfg)
     cur = cfg.get("voice_preset", "turbo")
     if cur == "hoaimy":
         cur = "turbo"
@@ -1197,11 +1932,20 @@ def _build_public_brain_status() -> dict[str, Any]:
     return {
         "type": "brain_status",
         "current": cur,
+        "voice_style": cfg.get("voice_style", "natural"),
+        "voice_style_custom": cfg.get("voice_style_custom", ""),
+        "bot_name": bot_name,
+        "owner_name": owner_name,
+        "external_tts": _public_external_tts_view(cfg.get("external_tts")),
         "mic_state": MIC_STATE["state"],
         "mic_updated_at": round(MIC_STATE["updated_at"], 2),
         "presets": [
             {"id": k, "label": VOICE_PRESETS[k]["label"], "provider": VOICE_PRESETS[k]["tts_provider"]}
             for k in PUBLIC_VOICE_KEYS
+        ],
+        "styles": [
+            {"id": k, "label": v[0]}
+            for k, v in VOICE_STYLES.items()
         ],
     }
 
@@ -1221,7 +1965,13 @@ async def handle_voices_get(_request: web.Request) -> web.Response:
         {
             "ok": True,
             "current": st["current"],
+            "voice_style": st["voice_style"],
+            "voice_style_custom": st["voice_style_custom"],
+            "bot_name": st["bot_name"],
+            "owner_name": st["owner_name"],
+            "external_tts": st["external_tts"],
             "presets": st["presets"],
+            "styles": st["styles"],
         },
         headers=_brain_cors(),
     )
@@ -1232,19 +1982,78 @@ async def handle_voice_post(request: web.Request) -> web.Response:
         body = await request.json()
     except Exception:
         return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_brain_cors())
-    preset = str(body.get("preset", "")).lower().strip()
-    updated = apply_voice_preset(preset)
+    preset = body.get("preset")
+    voice_style = body.get("voice_style") if "voice_style" in body else body.get("style")
+    voice_style_custom = body.get("voice_style_custom") if "voice_style_custom" in body else None
+    external_tts = body.get("external_tts") if isinstance(body.get("external_tts"), dict) else None
+    updated = apply_voice_preset(
+        preset_id=str(preset) if preset is not None and str(preset).strip() else None,
+        voice_style=str(voice_style) if voice_style is not None else None,
+        voice_style_custom=str(voice_style_custom) if voice_style_custom is not None else None,
+        external_tts=external_tts,
+    )
     if not updated:
         return web.json_response({"ok": False, "error": "unknown_preset"}, status=400, headers=_brain_cors())
-    cur = updated["voice_preset"]
-    label = VOICE_PRESETS[cur]["label"]
+    cur = updated.get("voice_preset", "turbo")
+    label = VOICE_PRESETS.get(cur, {}).get("label", cur)
+    bot_name, owner_name = get_identity(updated)
     if ACTIVE_VOICE_PREVIEW_CB is not None and body.get("preview", True):
         try:
-            asyncio.create_task(ACTIVE_VOICE_PREVIEW_CB(f"Em đã đổi sang giọng {label.split('(')[0].strip()} rồi anh Phong nhé!"))
+            asyncio.create_task(
+                ACTIVE_VOICE_PREVIEW_CB(
+                    f"Chào {owner_name}, em {bot_name} đã đổi sang giọng {label.split('(')[0].strip()} rồi nhé!"
+                )
+            )
         except Exception:
             pass
     asyncio.create_task(_push_brain_status_to_cloud())
-    return web.json_response({"ok": True, "current": cur, "label": label}, headers=_brain_cors())
+    return web.json_response(
+        {
+            "ok": True,
+            "current": cur,
+            "label": label,
+            "voice_style": updated.get("voice_style", "natural"),
+            "voice_style_custom": updated.get("voice_style_custom", ""),
+            "external_tts": _public_external_tts_view(updated.get("external_tts")),
+            "bot_name": bot_name,
+            "owner_name": owner_name,
+        },
+        headers=_brain_cors(),
+    )
+
+
+async def handle_identity_get(_request: web.Request) -> web.Response:
+    bot_name, owner_name = get_identity()
+    return web.json_response(
+        {"ok": True, "bot_name": bot_name, "owner_name": owner_name},
+        headers=_brain_cors(),
+    )
+
+
+async def handle_identity_post(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_brain_cors())
+    b_in = body.get("bot_name") if "bot_name" in body else None
+    o_in = body.get("owner_name") if "owner_name" in body else None
+    updated = apply_identity(
+        bot_name=str(b_in) if b_in is not None else None,
+        owner_name=str(o_in) if o_in is not None else None,
+    )
+    bot_name, owner_name = get_identity(updated)
+    if ACTIVE_VOICE_PREVIEW_CB is not None and body.get("preview", False):
+        try:
+            asyncio.create_task(
+                ACTIVE_VOICE_PREVIEW_CB(f"Chào {owner_name}, từ giờ em tên là {bot_name} nhé!")
+            )
+        except Exception:
+            pass
+    asyncio.create_task(_push_brain_status_to_cloud())
+    return web.json_response(
+        {"ok": True, "bot_name": bot_name, "owner_name": owner_name},
+        headers=_brain_cors(),
+    )
 
 
 LAST_OTA_BY_IP: dict[str, float] = {}
@@ -1342,24 +2151,57 @@ async def trigger_robot_studio(
     auto_dance: str = "",
     alarm: str = "",
     alarm_tone: str = "",
+    action_dir: int = 1,
+    steps: int = 0,
+    brightness: int = -1,
+    brightness_delta: int = 0,
+    hud: str = "",
+    pomo: str = "",
+    sleep: str = "",
 ) -> None:
     if not robot_ip and CLOUD_DISPATCH_HOOK is None:
         return
     try:
+        st_cache: dict[str, Any] | None = None
+
+        async def _get_status() -> dict[str, Any]:
+            nonlocal st_cache
+            if st_cache is not None:
+                return st_cache
+            if CLOUD_STATUS_HOOK is not None:
+                st_cache = CLOUD_STATUS_HOOK() or {}
+                return st_cache
+            if robot_ip:
+                async with session.get(f"http://{robot_ip}/api/status", timeout=aiohttp.ClientTimeout(total=3)) as sr:
+                    if sr.status == 200:
+                        st_cache = await sr.json()
+                        return st_cache
+            st_cache = {}
+            return st_cache
+
         soul_patch: dict[str, Any] = {}
         if volume >= 0:
             soul_patch["volume"] = max(0, min(100, volume))
         elif volume_delta != 0:
-            cur_v = 50
-            if CLOUD_STATUS_HOOK is not None:
-                st = CLOUD_STATUS_HOOK() or {}
-                cur_v = int(st.get("volume", 50))
-            elif robot_ip:
-                async with session.get(f"http://{robot_ip}/api/status", timeout=aiohttp.ClientTimeout(total=3)) as sr:
-                    if sr.status == 200:
-                        st = await sr.json()
-                        cur_v = int(st.get("volume", 50))
+            st = await _get_status()
+            cur_v = int(st.get("volume", 50))
             soul_patch["volume"] = max(0, min(100, cur_v + volume_delta))
+        if brightness >= 0:
+            soul_patch["brightness"] = max(10, min(100, brightness))
+        elif brightness_delta != 0:
+            st = await _get_status()
+            cur_b = int(st.get("brightness", 50))
+            soul_patch["brightness"] = max(10, min(100, cur_b + brightness_delta))
+        if hud == "face":
+            soul_patch["display_mode"] = 0
+        elif hud == "clock":
+            soul_patch["display_mode"] = 1
+        elif hud == "pomo":
+            soul_patch["display_mode"] = 2
+        if sleep == "on":
+            soul_patch["sleep_mode"] = True
+        elif sleep == "off":
+            soul_patch["sleep_mode"] = False
         if auto_dance == "off":
             soul_patch["auto_dance"] = False
             action = "stop"
@@ -1367,15 +2209,60 @@ async def trigger_robot_studio(
             soul_patch["auto_dance"] = True
         if soul_patch:
             await _post_robot_api(session, robot_ip, "/api/soul", soul_patch, timeout_s=3.0)
+        if pomo:
+            pomo_body: dict[str, Any] = {}
+            if pomo.startswith("start:"):
+                try:
+                    pomo_body["work_min"] = max(1, min(90, int(pomo.split(":", 1)[1])))
+                except ValueError:
+                    pass
+                pomo_body["command"] = "start"
+            elif pomo.startswith("min:"):
+                try:
+                    pomo_body["work_min"] = max(1, min(90, int(pomo.split(":", 1)[1])))
+                except ValueError:
+                    pass
+                pomo_body["command"] = "reset"
+            elif pomo in ("start", "pause", "reset"):
+                pomo_body["command"] = pomo
+            if pomo_body:
+                await _post_robot_api(session, robot_ip, "/api/pomodoro", pomo_body, timeout_s=3.0)
         if action:
+            act_dir = -1 if action_dir < 0 else 1
+            if action in ("walk", "turn"):
+                act_steps = steps if steps > 0 else 3
+                act_speed = 950
+                act_amt = 22
+            elif action in ("wave", "hand_wave", "home", "sit", "stop", "hands_up", "hands_down", "sleep_pose"):
+                act_steps = 1
+                act_speed = 700
+                act_amt = 0
+            else:
+                act_steps = steps if steps > 0 else 3
+                act_speed = 640
+                act_amt = 22
             await _post_robot_api(
                 session, robot_ip, "/api/action",
-                {"action": action, "steps": 3, "speed": 640, "amount": 22}, timeout_s=3.0,
+                {"action": action, "steps": act_steps, "speed": act_speed, "direction": act_dir, "amount": act_amt},
+                timeout_s=3.0,
             )
         if music == "__stop__":
             await _post_robot_api(session, robot_ip, "/api/music", {"action": "stop"}, timeout_s=4.0)
             await _post_robot_api(session, robot_ip, "/api/soul", {"display_mode": 0}, timeout_s=3.0)
             await _post_robot_api(session, robot_ip, "/api/emotion", {"emotion": "neutral"}, timeout_s=3.0)
+        elif music == "__pause__":
+            await _post_robot_api(session, robot_ip, "/api/music", {"action": "pause"}, timeout_s=3.0)
+        elif music == "__resume__":
+            await _post_robot_api(session, robot_ip, "/api/music", {"action": "resume"}, timeout_s=3.0)
+        elif music.startswith("__seek__:"):
+            s_arg = music.split(":", 1)[1].strip()
+            try:
+                if s_arg.startswith("+") or s_arg.startswith("-"):
+                    await _post_robot_api(session, robot_ip, "/api/music", {"action": "seek_rel", "delta": int(s_arg)}, timeout_s=3.0)
+                else:
+                    await _post_robot_api(session, robot_ip, "/api/music", {"action": "seek", "sec": max(0, int(s_arg))}, timeout_s=3.0)
+            except ValueError:
+                pass
         elif music:
             await _post_robot_api(session, robot_ip, "/api/music", {"action": "play", "song": music}, timeout_s=6.0)
         alm_str = (alarm or "").lower().strip()
@@ -1434,9 +2321,12 @@ async def process_remote_audio_turn(
     abort_ev = asyncio.Event()
 
     async def _on_meta(m: dict[str, Any]) -> None:
+        if m.get("bot_name") or m.get("owner_name"):
+            apply_identity(bot_name=m.get("bot_name") or None, owner_name=m.get("owner_name") or None)
         req_v = m.get("voice", "")
-        if req_v and req_v in VOICE_PRESETS:
-            apply_voice_preset(req_v)
+        req_st = m.get("style", "")
+        if req_v or req_st:
+            apply_voice_preset(preset_id=req_v or None, voice_style=req_st or None)
 
     async def _on_clause(_c: str) -> None:
         return
@@ -1447,41 +2337,65 @@ async def process_remote_audio_turn(
     if meta.get("ignore") or not full_reply.strip():
         return {"ok": False, "error": "no_speech", "reply_text": "", "pcm24": b""}
 
+    infer_command_fallbacks(meta, full_reply)
+    if meta.get("bot_name") or meta.get("owner_name"):
+        apply_identity(bot_name=meta.get("bot_name") or None, owner_name=meta.get("owner_name") or None)
+    if meta.get("voice") or meta.get("style"):
+        apply_voice_preset(preset_id=meta.get("voice") or None, voice_style=meta.get("style") or None)
+
     cfg_now = load_config()
-    infer_stop_music_intent(meta, full_reply)
+    bot_name, owner_name = get_identity(cfg_now)
     eff_action = meta.get("action", "")
     if not eff_action and meta.get("emotion") in EMOTION_AUTO_ACTION and not meta.get("music"):
         eff_action = EMOTION_AUTO_ACTION[meta["emotion"]]
 
-    REMOTE_AI_HISTORY.append({"role": "user", "text": "(remote phone voice)"})
+    u_note = meta.get("u") or "(remote phone voice)"
+    REMOTE_AI_HISTORY.append({"role": "user", "text": u_note})
     REMOTE_AI_HISTORY.append({"role": "model", "text": full_reply})
     del REMOTE_AI_HISTORY[:-12]
 
     pcm_arr = await synthesize_speech_pcm(session, cfg_now, full_reply, meta.get("lang", "vi"))
     pcm_bytes = pcm_arr.astype(np.int16).tobytes() if pcm_arr.size > 0 else b""
     log.info(
-        "REMOTE AI VOICE turn %.2fs (TTFT=%.2fs) [%s/%s] -> '%s' (act=%s music=%s)",
+        "REMOTE AI VOICE turn %.2fs (TTFT=%.2fs) [%s/%s/%s] u='%s' -> '%s' (act=%s dir=%s music=%s hud=%s pomo=%s)",
         time.time() - t0,
         ttft,
         meta.get("emotion", "happy"),
-        cfg_now.get("voice_preset", "nam"),
+        cfg_now.get("voice_preset", "turbo"),
+        LAST_TTS_ENGINE,
+        u_note[:50],
         full_reply[:80],
         eff_action,
+        meta.get("action_dir", 1),
         meta.get("music", ""),
+        meta.get("hud", ""),
+        meta.get("pomo", ""),
     )
     return {
         "ok": True,
+        "said": meta.get("u", ""),
         "reply_text": full_reply,
         "emotion": meta.get("emotion", "happy"),
         "lang": meta.get("lang", "vi"),
         "action": eff_action,
+        "action_dir": meta.get("action_dir", 1),
+        "steps": meta.get("steps", 0),
         "music": meta.get("music", ""),
         "volume": meta.get("volume", -1),
         "volume_delta": meta.get("volume_delta", 0),
+        "brightness": meta.get("brightness", -1),
+        "brightness_delta": meta.get("brightness_delta", 0),
+        "hud": meta.get("hud", ""),
+        "pomo": meta.get("pomo", ""),
+        "sleep": meta.get("sleep", ""),
         "auto_dance": meta.get("auto_dance", ""),
         "alarm": meta.get("alarm", ""),
         "alarm_tone": meta.get("alarm_tone", ""),
-        "voice": cfg_now.get("voice_preset", "nam"),
+        "voice": cfg_now.get("voice_preset", "turbo"),
+        "voice_style": cfg_now.get("voice_style", "natural"),
+        "engine_used": LAST_TTS_ENGINE,
+        "bot_name": bot_name,
+        "owner_name": owner_name,
         "pcm24": pcm_bytes,
         "latency_sec": round(time.time() - t0, 2),
         "ttft_sec": round(ttft, 2),
@@ -1541,7 +2455,8 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     async def send_boot_greeting() -> None:
         nonlocal listening, pcm_chunks, speech_detected, speech_frames, silence_frames, idle_frames
         cfg_now = load_config()
-        greet = "Chào anh Phong, em Otto lên sóng rồi đây! Anh cứ nói thẳng luôn không cần bấm nút nhé!"
+        bot_name, owner_name = get_identity(cfg_now)
+        greet = f"Chào {owner_name}, em {bot_name} lên sóng rồi đây! {owner_name} cứ nói thẳng luôn không cần bấm nút nhé!"
         log.info("Hands-free boot auto-greeting -> '%s'", greet)
         _set_mic_state("speaking", session_id)
         await send_json({"type": "llm", "emotion": "happy", "text": greet})
@@ -1615,15 +2530,14 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         _set_mic_state("thinking", session_id)
         await send_json({"type": "llm", "emotion": "thinking", "text": "..."})
 
-        pcm_8k = raw_pcm[::2]
-        wav_bytes = await asyncio.to_thread(pcm16_to_wav_bytes, pcm_8k, 8000)
+        wav_bytes = await asyncio.to_thread(pcm16_to_wav_bytes, raw_pcm, 16000)
 
         clause_q: asyncio.Queue[str | None] = asyncio.Queue()
         opus_q: asyncio.Queue[tuple[str, list[bytes]] | None] = asyncio.Queue()
         meta_holder: dict[str, Any] = {"lang": "vi", "emotion": "happy"}
         tts_started = False
         ttfa_sec = 0.0
-        use_single_tts = cfg_now.get("tts_provider", "gtts").lower() == "gemini"
+        use_single_tts = cfg_now.get("tts_provider", "gtts").lower() in ("gemini", "external", "edge")
         buffered_clauses: list[str] = []
 
         async def on_meta(m: dict[str, Any]) -> None:
@@ -1632,12 +2546,21 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             meta_holder.update(m)
             if m.get("ignore") or abort_event.is_set() or ws.closed:
                 return
+            if m.get("bot_name") or m.get("owner_name"):
+                cfg_now = apply_identity(
+                    bot_name=m.get("bot_name") or None,
+                    owner_name=m.get("owner_name") or None,
+                )
             req_voice = m.get("voice", "")
-            if req_voice and req_voice in VOICE_PRESETS:
-                updated = apply_voice_preset(req_voice)
+            req_style = m.get("style", "")
+            if req_voice or req_style:
+                updated = apply_voice_preset(
+                    preset_id=req_voice or None,
+                    voice_style=req_style or None,
+                )
                 if updated:
                     cfg_now = updated
-                    use_single_tts = cfg_now.get("tts_provider", "gtts").lower() == "gemini"
+                    use_single_tts = cfg_now.get("tts_provider", "gtts").lower() in ("gemini", "external", "edge")
             await send_json({"type": "llm", "emotion": m["emotion"], "text": ""})
 
         async def on_clause(clause: str) -> None:
@@ -1728,27 +2651,44 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         if tts_started:
             await send_json({"type": "tts", "state": "stop"})
 
-        infer_stop_music_intent(meta, full_reply)
+        infer_command_fallbacks(meta, full_reply)
+        if meta.get("bot_name") or meta.get("owner_name"):
+            cfg_now = apply_identity(
+                bot_name=meta.get("bot_name") or None,
+                owner_name=meta.get("owner_name") or None,
+            )
+        if meta.get("voice") or meta.get("style"):
+            upd_v = apply_voice_preset(
+                preset_id=meta.get("voice") or None,
+                voice_style=meta.get("style") or None,
+            )
+            if upd_v:
+                cfg_now = upd_v
         eff_action = meta.get("action", "")
         if not eff_action and meta.get("emotion") in EMOTION_AUTO_ACTION and not meta.get("music"):
             eff_action = EMOTION_AUTO_ACTION[meta["emotion"]]
 
-        history.append({"role": "user", "text": "(voice)"})
+        u_note = meta.get("u") or "(voice)"
+        history.append({"role": "user", "text": u_note})
         history.append({"role": "model", "text": full_reply})
 
         log.info(
-            "STREAM turn TTFT=%.2fs TTFA=%.2fs TOTAL=%.2fs [%s/%s/%s] -> '%s' (act=%s music=%s alarm=%s tone=%s)",
+            "STREAM turn TTFT=%.2fs TTFA=%.2fs TOTAL=%.2fs [%s/%s/%s/%s] u='%s' -> '%s' (act=%s dir=%s music=%s hud=%s pomo=%s alarm=%s)",
             ttft_sec,
             ttfa_sec,
             time.time() - t0,
             meta.get("lang", "vi"),
             meta.get("emotion", "happy"),
             cfg_now.get("voice_preset", "turbo"),
+            LAST_TTS_ENGINE,
+            u_note[:50],
             full_reply,
             eff_action,
+            meta.get("action_dir", 1),
             meta.get("music", ""),
+            meta.get("hud", ""),
+            meta.get("pomo", ""),
             meta.get("alarm", ""),
-            meta.get("alarm_tone", ""),
         )
 
         if meta.get("walkie") == "dad" and not abort_event.is_set():
@@ -1768,6 +2708,11 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             or meta.get("music")
             or meta.get("volume", -1) >= 0
             or meta.get("volume_delta", 0) != 0
+            or meta.get("brightness", -1) >= 0
+            or meta.get("brightness_delta", 0) != 0
+            or meta.get("hud")
+            or meta.get("pomo")
+            or meta.get("sleep")
             or meta.get("auto_dance")
             or alm_val
             or tone_val
@@ -1783,10 +2728,21 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                     meta.get("auto_dance", ""),
                     alm_val,
                     tone_val,
+                    action_dir=meta.get("action_dir", 1),
+                    steps=meta.get("steps", 0),
+                    brightness=meta.get("brightness", -1),
+                    brightness_delta=meta.get("brightness_delta", 0),
+                    hud=meta.get("hud", ""),
+                    pomo=meta.get("pomo", ""),
+                    sleep=meta.get("sleep", ""),
                 )
             )
 
-        if meta.get("end_chat") or (meta.get("music") and meta.get("music") != "__stop__"):
+        if meta.get("end_chat") or (
+            meta.get("music")
+            and meta.get("music") not in ("__stop__", "__pause__", "__resume__")
+            and not str(meta.get("music", "")).startswith("__seek__:")
+        ):
             await asyncio.sleep(0.25)
             if not ws.closed:
                 await ws.close()
@@ -1890,9 +2846,9 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                 rms = float(np.sqrt(np.mean(pcm.astype(np.float32) ** 2)))
                 if not speech_detected:
                     noise_floor = 0.92 * noise_floor + 0.08 * min(rms, 600.0)
-                onset_rms = max(400.0, noise_floor * 2.5 + 180.0) if (robot_hands_free and not music_paused) else max(280.0, noise_floor * 2.0 + 120.0)
-                min_speech = 5 if (robot_hands_free and not music_paused) else 4
-                if rms > onset_rms or (speech_detected and rms > onset_rms * 0.65):
+                onset_rms = max(360.0, noise_floor * 2.4 + 160.0) if (robot_hands_free and not music_paused) else max(250.0, noise_floor * 1.9 + 110.0)
+                min_speech = 3
+                if rms > onset_rms or (speech_detected and rms > onset_rms * 0.60):
                     pcm_chunks.append(pcm)
                     speech_detected = True
                     speech_frames += 1
@@ -1901,13 +2857,14 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                 elif speech_detected:
                     pcm_chunks.append(pcm)
                     silence_frames += 1
-                    if speech_frames >= min_speech and silence_frames >= 5:
+                    silence_limit = 11 if speech_frames < 14 else 9
+                    if speech_frames >= min_speech and silence_frames >= silence_limit:
                         listening = False
                         flush_and_respond()
                 else:
                     pcm_chunks.append(pcm)
-                    if len(pcm_chunks) > 5:
-                        pcm_chunks = pcm_chunks[-5:]
+                    if len(pcm_chunks) > 6:
+                        pcm_chunks = pcm_chunks[-6:]
                     idle_frames += 1
                     if (music_paused or not robot_hands_free) and idle_frames >= 120:
                         listening = False
@@ -1978,6 +2935,20 @@ async def _cloud_brain_relay_loop(session: aiohttp.ClientSession) -> None:
                             continue
                         cid = str(req.get("id", ""))
                         action = str(req.get("action") or req.get("type") or "").strip().lower()
+                        if action == "set_identity":
+                            updated = apply_identity(
+                                bot_name=req.get("bot_name"),
+                                owner_name=req.get("owner_name"),
+                            )
+                            bn, on = get_identity(updated)
+                            await ws.send_str(
+                                json.dumps(
+                                    {"type": "ack", "id": cid, "ok": True, "bot_name": bn, "owner_name": on},
+                                    ensure_ascii=False,
+                                )
+                            )
+                            await ws.send_str(json.dumps(_build_public_brain_status(), ensure_ascii=False))
+                            continue
                         if action != "set_voice":
                             await ws.send_str(
                                 json.dumps(
@@ -1988,7 +2959,12 @@ async def _cloud_brain_relay_loop(session: aiohttp.ClientSession) -> None:
                             continue
                         preset = str(req.get("preset", "")).lower().strip()
                         preview = bool(req.get("preview", True))
-                        updated = apply_voice_preset(preset)
+                        updated = apply_voice_preset(
+                            preset_id=preset or None,
+                            voice_style=req.get("voice_style"),
+                            voice_style_custom=req.get("voice_style_custom"),
+                            external_tts=req.get("external_tts") if isinstance(req.get("external_tts"), dict) else None,
+                        )
                         if not updated:
                             await ws.send_str(
                                 json.dumps(
@@ -1997,20 +2973,32 @@ async def _cloud_brain_relay_loop(session: aiohttp.ClientSession) -> None:
                                 )
                             )
                             continue
-                        cur = updated["voice_preset"]
-                        label = VOICE_PRESETS[cur]["label"]
+                        cur = updated.get("voice_preset", "turbo")
+                        label = VOICE_PRESETS.get(cur, {}).get("label", cur)
+                        bn, on = get_identity(updated)
                         if ACTIVE_VOICE_PREVIEW_CB is not None and preview:
                             try:
                                 asyncio.create_task(
                                     ACTIVE_VOICE_PREVIEW_CB(
-                                        f"Em đã đổi sang giọng {label.split('(')[0].strip()} rồi anh Phong nhé!"
+                                        f"Chào {on}, em {bn} đã đổi sang giọng {label.split('(')[0].strip()} rồi nhé!"
                                     )
                                 )
                             except Exception:
                                 pass
                         await ws.send_str(
                             json.dumps(
-                                {"type": "ack", "id": cid, "ok": True, "current": cur, "label": label},
+                                {
+                                    "type": "ack",
+                                    "id": cid,
+                                    "ok": True,
+                                    "current": cur,
+                                    "label": label,
+                                    "voice_style": updated.get("voice_style", "natural"),
+                                    "voice_style_custom": updated.get("voice_style_custom", ""),
+                                    "external_tts": _public_external_tts_view(updated.get("external_tts")),
+                                    "bot_name": bn,
+                                    "owner_name": on,
+                                },
                                 ensure_ascii=False,
                             )
                         )
@@ -2061,6 +3049,9 @@ def create_app() -> web.Application:
     app.router.add_route("OPTIONS", "/voices", handle_brain_options)
     app.router.add_post("/voice", handle_voice_post)
     app.router.add_route("OPTIONS", "/voice", handle_brain_options)
+    app.router.add_get("/identity", handle_identity_get)
+    app.router.add_post("/identity", handle_identity_post)
+    app.router.add_route("OPTIONS", "/identity", handle_brain_options)
     app.router.add_get("/ota/", handle_ota)
     app.router.add_post("/ota/", handle_ota)
     app.router.add_get("/ota", handle_ota)

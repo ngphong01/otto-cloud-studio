@@ -1117,7 +1117,7 @@ def _transcode_to_wav_8k(raw_audio: bytes) -> bytes | None:
             [
                 FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
                 "-i", tmp_path,
-                "-vn", "-ar", "8000", "-ac", "1", "-c:a", "pcm_s16le",
+                "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
                 "-f", "wav", "pipe:1",
             ],
             capture_output=True,
@@ -1416,10 +1416,20 @@ async def handle_remote_status(request: web.Request) -> web.Response:
     brain_mode = "relay" if relay_brain_online else ("cloud" if cloud_brain_online else "offline")
     if relay_brain_online and bentry:
         brain_voice = str(bentry.get("current", ""))
+        brain_style = str(bentry.get("voice_style", "natural"))
+        bot_name = str(bentry.get("bot_name", "Otto"))
+        owner_name = str(bentry.get("owner_name", "anh Phong"))
     elif EMBEDDED_BRAIN is not None:
-        brain_voice = str(EMBEDDED_BRAIN._build_public_brain_status().get("current", ""))
+        bst = EMBEDDED_BRAIN._build_public_brain_status()
+        brain_voice = str(bst.get("current", ""))
+        brain_style = str(bst.get("voice_style", "natural"))
+        bot_name = str(bst.get("bot_name", "Otto"))
+        owner_name = str(bst.get("owner_name", "anh Phong"))
     else:
         brain_voice = ""
+        brain_style = "natural"
+        bot_name = "Otto"
+        owner_name = "anh Phong"
 
     last_pc_ping = PC_MUSIC_PINGS.get(key, 0.0)
     pc_music_online = bool(last_pc_ping > 0 and (now - last_pc_ping) < 180.0)
@@ -1432,6 +1442,9 @@ async def handle_remote_status(request: web.Request) -> web.Response:
             "brain_online": brain_online,
             "brain_mode": brain_mode,
             "brain_voice": brain_voice,
+            "brain_style": brain_style,
+            "bot_name": bot_name,
+            "owner_name": owner_name,
             "pc_music_online": pc_music_online,
             "mic_state": _current_mic_state(key),
             "walkie_inbox_count": len(WALKIE_INBOX.get(key, [])),
@@ -1551,6 +1564,18 @@ async def handle_remote_brain_ws(request: web.Request) -> web.WebSocketResponse:
                         entry["current"] = data["current"]
                     if isinstance(data.get("presets"), list):
                         entry["presets"] = data["presets"]
+                    if isinstance(data.get("styles"), list):
+                        entry["styles"] = data["styles"]
+                    if isinstance(data.get("voice_style"), str):
+                        entry["voice_style"] = data["voice_style"]
+                    if isinstance(data.get("voice_style_custom"), str):
+                        entry["voice_style_custom"] = data["voice_style_custom"]
+                    if isinstance(data.get("bot_name"), str):
+                        entry["bot_name"] = data["bot_name"]
+                    if isinstance(data.get("owner_name"), str):
+                        entry["owner_name"] = data["owner_name"]
+                    if isinstance(data.get("external_tts"), dict):
+                        entry["external_tts"] = data["external_tts"]
                     if isinstance(data.get("mic_state"), str):
                         entry["mic_state"] = data["mic_state"]
                 elif mtype == "ack":
@@ -1578,17 +1603,41 @@ async def handle_remote_brain_voices(request: web.Request) -> web.Response:
     relay_online = bool(ws is not None and not ws.closed and (now - entry.get("last_seen", 0)) < 90)
     if relay_online and entry:
         return web.json_response(
-            {"ok": True, "online": True, "mode": "relay", "current": entry.get("current", ""), "presets": entry.get("presets", [])},
+            {
+                "ok": True,
+                "online": True,
+                "mode": "relay",
+                "current": entry.get("current", ""),
+                "voice_style": entry.get("voice_style", "natural"),
+                "voice_style_custom": entry.get("voice_style_custom", ""),
+                "bot_name": entry.get("bot_name", "Otto"),
+                "owner_name": entry.get("owner_name", "anh Phong"),
+                "external_tts": entry.get("external_tts", {}),
+                "presets": entry.get("presets", []),
+                "styles": entry.get("styles", []),
+            },
             headers=_cors_headers(),
         )
     if EMBEDDED_BRAIN is not None:
         st = EMBEDDED_BRAIN._build_public_brain_status()
         return web.json_response(
-            {"ok": True, "online": _embedded_brain_ready(), "mode": "cloud", "current": st["current"], "presets": st["presets"]},
+            {
+                "ok": True,
+                "online": _embedded_brain_ready(),
+                "mode": "cloud",
+                "current": st["current"],
+                "voice_style": st["voice_style"],
+                "voice_style_custom": st["voice_style_custom"],
+                "bot_name": st["bot_name"],
+                "owner_name": st["owner_name"],
+                "external_tts": st["external_tts"],
+                "presets": st["presets"],
+                "styles": st["styles"],
+            },
             headers=_cors_headers(),
         )
     return web.json_response(
-        {"ok": True, "online": False, "mode": "offline", "current": "", "presets": []},
+        {"ok": True, "online": False, "mode": "offline", "current": "", "presets": [], "styles": []},
         headers=_cors_headers(),
     )
 
@@ -1604,21 +1653,83 @@ async def handle_remote_brain_voice(request: web.Request) -> web.Response:
     except Exception:
         return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
 
-    preset = str(payload.get("preset", "")).lower().strip()
+    preset = str(payload.get("preset", "") or "").lower().strip()
+    voice_style = payload.get("voice_style") if "voice_style" in payload else payload.get("style")
+    voice_style_custom = payload.get("voice_style_custom") if "voice_style_custom" in payload else None
+    external_tts = payload.get("external_tts") if isinstance(payload.get("external_tts"), dict) else None
     preview = bool(payload.get("preview", True))
-    if not preset:
+    play_on_otto = bool(payload.get("play_on_otto", True))
+    if not preset and voice_style is None and voice_style_custom is None and external_tts is None:
         return web.json_response({"ok": False, "error": "missing_preset"}, status=400, headers=_cors_headers())
 
     entry = REMOTE_BRAINS.get(key)
     ws = entry.get("ws") if entry else None
     if ws is None or ws.closed:
         if EMBEDDED_BRAIN is not None:
-            updated = EMBEDDED_BRAIN.apply_voice_preset(preset)
+            t0 = time.time()
+            updated = EMBEDDED_BRAIN.apply_voice_preset(
+                preset_id=preset or None,
+                voice_style=str(voice_style) if voice_style is not None else None,
+                voice_style_custom=str(voice_style_custom) if voice_style_custom is not None else None,
+                external_tts=external_tts,
+            )
             if not updated:
                 return web.json_response({"ok": False, "error": "unknown_preset"}, status=400, headers=_cors_headers())
-            cur = updated["voice_preset"]
-            label = EMBEDDED_BRAIN.VOICE_PRESETS[cur]["label"]
-            return web.json_response({"ok": True, "mode": "cloud", "current": cur, "label": label}, headers=_cors_headers())
+            cur = updated.get("voice_preset", "turbo")
+            label = EMBEDDED_BRAIN.VOICE_PRESETS.get(cur, {}).get("label", cur)
+            bot_name, owner_name = EMBEDDED_BRAIN.get_identity(updated)
+            preview_clip_url = ""
+            engine_used = updated.get("tts_provider", "gtts")
+            sample_text = ""
+            delivered_otto = False
+            if preview:
+                http_sess = request.app.get(EMBEDDED_BRAIN.HTTP_SESSION_KEY)
+                if EMBEDDED_BRAIN.ACTIVE_VOICE_PREVIEW_CB is not None:
+                    sample_text = f"Chào {owner_name}, em {bot_name} đã đổi sang giọng {label.split('(')[0].strip()} rồi nhé!"
+                    try:
+                        asyncio.create_task(EMBEDDED_BRAIN.ACTIVE_VOICE_PREVIEW_CB(sample_text))
+                        delivered_otto = True
+                    except Exception:
+                        pass
+                if http_sess is not None:
+                    try:
+                        pcm_arr, engine_used, sample_text = await EMBEDDED_BRAIN.synthesize_voice_preview_pcm(http_sess, updated)
+                        if pcm_arr.size > 0:
+                            mp3_b = await asyncio.to_thread(_pcm24k_to_walkie_mp3, pcm_arr.astype("int16").tobytes())
+                            if mp3_b:
+                                cid = _store_walkie_clip(mp3_b)
+                                preview_clip_url = f"{_public_base_url(request)}/remote/walkie/clip/{cid}.mp3"
+                                if play_on_otto and not delivered_otto:
+                                    rent = REMOTE_ROBOTS.get(key)
+                                    rws = rent.get("ws") if rent else None
+                                    rst = rent.get("status", {}) if rent else {}
+                                    rmu = rst.get("music") if isinstance(rst, dict) else {}
+                                    music_busy = bool(isinstance(rmu, dict) and rmu.get("playing") and not rmu.get("paused"))
+                                    if rws is not None and not rws.closed and not music_busy:
+                                        delivered_otto = await _send_robot_ws_fire(
+                                            key, "/api/music", {"action": "play", "song": preview_clip_url}
+                                        )
+                    except Exception as exc:
+                        log.warning("Cloud voice preview synth error: %s", exc)
+            return web.json_response(
+                {
+                    "ok": True,
+                    "mode": "cloud",
+                    "current": cur,
+                    "label": label,
+                    "voice_style": updated.get("voice_style", "natural"),
+                    "voice_style_custom": updated.get("voice_style_custom", ""),
+                    "external_tts": EMBEDDED_BRAIN._public_external_tts_view(updated.get("external_tts")),
+                    "bot_name": bot_name,
+                    "owner_name": owner_name,
+                    "engine_used": engine_used,
+                    "sample_text": sample_text,
+                    "preview_clip_url": preview_clip_url,
+                    "delivered_otto": delivered_otto,
+                    "latency_sec": round(time.time() - t0, 2),
+                },
+                headers=_cors_headers(),
+            )
         return web.json_response(
             {"ok": False, "online": False, "error": "brain_offline"},
             status=503,
@@ -1632,12 +1743,14 @@ async def handle_remote_brain_voice(request: web.Request) -> web.Response:
     BRAIN_PENDING[cid] = fut
 
     try:
-        await ws.send_str(
-            json.dumps(
-                {"type": "cmd", "id": cid, "action": "set_voice", "preset": preset, "preview": preview},
-                ensure_ascii=False,
-            )
-        )
+        cmd_obj: dict[str, Any] = {"type": "cmd", "id": cid, "action": "set_voice", "preset": preset, "preview": preview}
+        if voice_style is not None:
+            cmd_obj["voice_style"] = voice_style
+        if voice_style_custom is not None:
+            cmd_obj["voice_style_custom"] = voice_style_custom
+        if external_tts is not None:
+            cmd_obj["external_tts"] = external_tts
+        await ws.send_str(json.dumps(cmd_obj, ensure_ascii=False))
         ack = await asyncio.wait_for(fut, timeout=6.0)
         if ack.get("ok") and isinstance(ack.get("current"), str):
             entry["current"] = ack["current"]
@@ -1646,7 +1759,123 @@ async def handle_remote_brain_voice(request: web.Request) -> web.Response:
                 "ok": bool(ack.get("ok", False)),
                 "current": ack.get("current", ""),
                 "label": ack.get("label", ""),
+                "voice_style": ack.get("voice_style", "natural"),
+                "voice_style_custom": ack.get("voice_style_custom", ""),
+                "external_tts": ack.get("external_tts", {}),
                 "error": ack.get("error", ""),
+            },
+            headers=_cors_headers(),
+        )
+    except asyncio.TimeoutError:
+        BRAIN_PENDING.pop(cid, None)
+        return web.json_response({"ok": False, "error": "brain_timeout"}, status=504, headers=_cors_headers())
+    except Exception as exc:
+        BRAIN_PENDING.pop(cid, None)
+        return web.json_response({"ok": False, "error": str(exc)}, status=502, headers=_cors_headers())
+
+
+async def handle_remote_brain_identity_get(request: web.Request) -> web.Response:
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    now = time.time()
+    entry = REMOTE_BRAINS.get(key)
+    ws = entry.get("ws") if entry else None
+    relay_online = bool(ws is not None and not ws.closed and (now - entry.get("last_seen", 0)) < 90)
+    if relay_online and entry:
+        return web.json_response(
+            {
+                "ok": True,
+                "mode": "relay",
+                "bot_name": entry.get("bot_name", "Otto"),
+                "owner_name": entry.get("owner_name", "anh Phong"),
+            },
+            headers=_cors_headers(),
+        )
+    if EMBEDDED_BRAIN is not None:
+        bn, on = EMBEDDED_BRAIN.get_identity()
+        return web.json_response(
+            {"ok": True, "mode": "cloud", "bot_name": bn, "owner_name": on},
+            headers=_cors_headers(),
+        )
+    return web.json_response(
+        {"ok": True, "mode": "offline", "bot_name": "Otto", "owner_name": "anh Phong"},
+        headers=_cors_headers(),
+    )
+
+
+async def handle_remote_brain_identity_post(request: web.Request) -> web.Response:
+    global BRAIN_CMD_SEQ
+    key = _check_remote_key(request)
+    if not key:
+        return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
+
+    bot_name = payload.get("bot_name") if "bot_name" in payload else None
+    owner_name = payload.get("owner_name") if "owner_name" in payload else None
+    preview = bool(payload.get("preview", False))
+
+    entry = REMOTE_BRAINS.get(key)
+    ws = entry.get("ws") if entry else None
+    if ws is None or ws.closed:
+        if EMBEDDED_BRAIN is not None:
+            updated = EMBEDDED_BRAIN.apply_identity(
+                bot_name=str(bot_name) if bot_name is not None else None,
+                owner_name=str(owner_name) if owner_name is not None else None,
+            )
+            bn, on = EMBEDDED_BRAIN.get_identity(updated)
+            preview_clip_url = ""
+            if preview:
+                http_sess = request.app.get(EMBEDDED_BRAIN.HTTP_SESSION_KEY)
+                if http_sess is not None:
+                    try:
+                        pcm_arr, _eng, _txt = await EMBEDDED_BRAIN.synthesize_voice_preview_pcm(
+                            http_sess, updated, custom_text=f"Chào {on}, từ giờ em tên là {bn} nhé!"
+                        )
+                        if pcm_arr.size > 0:
+                            mp3_b = await asyncio.to_thread(_pcm24k_to_walkie_mp3, pcm_arr.astype("int16").tobytes())
+                            if mp3_b:
+                                cid = _store_walkie_clip(mp3_b)
+                                preview_clip_url = f"{_public_base_url(request)}/remote/walkie/clip/{cid}.mp3"
+                                rent = REMOTE_ROBOTS.get(key)
+                                rws = rent.get("ws") if rent else None
+                                if rws is not None and not rws.closed:
+                                    await _send_robot_ws_fire(key, "/api/music", {"action": "play", "song": preview_clip_url})
+                    except Exception:
+                        pass
+            return web.json_response(
+                {"ok": True, "mode": "cloud", "bot_name": bn, "owner_name": on, "preview_clip_url": preview_clip_url},
+                headers=_cors_headers(),
+            )
+        return web.json_response({"ok": False, "error": "brain_offline"}, status=503, headers=_cors_headers())
+
+    BRAIN_CMD_SEQ += 1
+    cid = f"i{BRAIN_CMD_SEQ}"
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+    BRAIN_PENDING[cid] = fut
+    try:
+        await ws.send_str(
+            json.dumps(
+                {"type": "cmd", "id": cid, "action": "set_identity", "bot_name": bot_name, "owner_name": owner_name},
+                ensure_ascii=False,
+            )
+        )
+        ack = await asyncio.wait_for(fut, timeout=6.0)
+        if ack.get("ok"):
+            if isinstance(ack.get("bot_name"), str):
+                entry["bot_name"] = ack["bot_name"]
+            if isinstance(ack.get("owner_name"), str):
+                entry["owner_name"] = ack["owner_name"]
+        return web.json_response(
+            {
+                "ok": bool(ack.get("ok", False)),
+                "mode": "relay",
+                "bot_name": ack.get("bot_name", "Otto"),
+                "owner_name": ack.get("owner_name", "anh Phong"),
             },
             headers=_cors_headers(),
         )
@@ -1903,14 +2132,40 @@ input[type=range]{width:100%;accent-color:var(--cy);margin:4px 0}
 </div>
 
 <div class="card">
-  <div class="chd"><h3>6 Giọng nói AI qua 4G</h3><span class="bdg" id="vc-st">Đang kiểm tra</span></div>
-  <div class="g2">
-    <button id="vc-turbo" onclick="setVoice4g('turbo')">Nữ Siêu tốc (1.3s)</button>
-    <button id="vc-nam" onclick="setVoice4g('nam')">Nam Trầm (1.4s)</button>
-    <button id="vc-cute" onclick="setVoice4g('cute')">Robot Cute (1.3s)</button>
+  <div class="chd"><h3>Tên Bot &amp; Chủ nhân</h3><span class="bdg" id="id-st">Otto • anh Phong</span></div>
+  <div class="g2" style="margin-bottom:7px">
+    <input id="id-bot" type="text" placeholder="Tên Bot (VD: Otto, Misa)">
+    <input id="id-owner" type="text" placeholder="Tên Chủ nhân (VD: anh Phong)">
+  </div>
+  <button class="p" style="width:100%" onclick="saveIdentity4g()">Lưu tên Bot &amp; Chủ nhân</button>
+</div>
+
+<div class="card">
+  <div class="chd"><h3>Giọng nói AI &amp; Bắt chước phong cách</h3><span class="bdg" id="vc-st">Đang kiểm tra</span></div>
+  <div class="g2" style="margin-bottom:8px">
+    <button id="vc-turbo" onclick="setVoice4g('turbo')">Nữ Siêu tốc</button>
+    <button id="vc-nam" onclick="setVoice4g('nam')">Nam Trầm Nhanh</button>
+    <button id="vc-cute" onclick="setVoice4g('cute')">Robot Cute</button>
     <button id="vc-puck" onclick="setVoice4g('puck')">Gemini Puck (Nam)</button>
     <button id="vc-charon" onclick="setVoice4g('charon')">Gemini Charon (Trầm)</button>
-    <button id="vc-aoede" onclick="setVoice4g('aoede')">Gemini Aoede (Nữ)</button>
+    <button id="vc-aoede" onclick="setVoice4g('aoede')">Gemini Aoede (Nữ ấm)</button>
+    <button id="vc-kore" onclick="setVoice4g('kore')">Gemini Kore (Nữ sáng)</button>
+    <button id="vc-zephyr" onclick="setVoice4g('zephyr')">Gemini Zephyr</button>
+    <button id="vc-hoaimy_hd" onclick="setVoice4g('hoaimy_hd')">Edge Hoài My</button>
+    <button id="vc-namminh_hd" onclick="setVoice4g('namminh_hd')">Edge Nam Minh</button>
+  </div>
+  <div class="row">
+    <select id="vc-style" onchange="setStyle4g()">
+      <option value="natural">Phong cách AI: Tự nhiên vui vẻ</option>
+      <option value="southern">Phong cách AI: Miền Nam ngọt ngào</option>
+      <option value="northern">Phong cách AI: Hà Nội truyền cảm</option>
+      <option value="mc">Phong cách AI: MC sôi động</option>
+      <option value="kid">Phong cách AI: Trẻ con tinh nghịch</option>
+      <option value="whisper">Phong cách AI: Thì thầm êm dịu</option>
+      <option value="story">Phong cách AI: Kể chuyện cổ tích</option>
+      <option value="roast">Phong cách AI: Cà khịa lầy lội</option>
+      <option value="robot">Phong cách AI: Robot Sci-Fi</option>
+    </select>
   </div>
 </div>
 
@@ -1919,11 +2174,12 @@ const $=id=>document.getElementById(id);
 const v=(id,x)=>{const el=$(id);if(el)el.textContent=x;};
 const KEY=new URLSearchParams(location.search).get('key')||'phong-otto';
 const TONES=['radar','morning','bell','cyber','siren'];
-const VOICES=['turbo','nam','cute','puck','charon','aoede'];
-let curTone='radar';
+const VOICES=['turbo','nam','cute','puck','charon','aoede','kore','zephyr','hoaimy_hd','namminh_hd','external'];
+let curTone='radar',previewAud=null;
 function fmtSec(s){s=Math.max(0,Math.floor(s||0));return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}
 function markTone(t){curTone=TONES.includes(t)?t:'radar';TONES.forEach(k=>{const el=$('at-'+k);if(el)el.classList.toggle('act',k===curTone);});}
 function markVoice(p){VOICES.forEach(k=>{const el=$('vc-'+k);if(el)el.classList.toggle('act',k===p);});}
+function playPreviewUrl(u){if(!u)return;try{if(previewAud){previewAud.pause();previewAud=null;}previewAud=new Audio(u);previewAud.play().catch(()=>{});}catch(e){}}
 async function sync(){
   try{
     const r=await fetch('/remote/status?key='+encodeURIComponent(KEY));
@@ -1936,6 +2192,12 @@ async function sync(){
     brP.className='pill '+(d.brain_online?'ok':'bad');
     v('vc-st',d.brain_online?('ONLINE'+(d.brain_voice?' • '+d.brain_voice:'')):'PC Brain OFF');
     if(d.brain_voice)markVoice(d.brain_voice);
+    if(d.brain_style&&$('vc-style')&&document.activeElement!==$('vc-style'))$('vc-style').value=d.brain_style;
+    if(d.bot_name||d.owner_name){
+      v('id-st',(d.bot_name||'Otto')+' • '+(d.owner_name||'anh Phong'));
+      if($('id-bot')&&document.activeElement!==$('id-bot'))$('id-bot').value=d.bot_name||'Otto';
+      if($('id-owner')&&document.activeElement!==$('id-owner'))$('id-owner').value=d.owner_name||'anh Phong';
+    }
     if(d.online&&d.status){
       const s=d.status;
       const bat=s.battery??'--';
@@ -2017,16 +2279,52 @@ async function loadVoices4g(){
     const r=await fetch('/remote/brain/voices?key='+encodeURIComponent(KEY));
     const d=await r.json();
     if(d.ok&&d.current)markVoice(d.current);
+    if(d.ok&&d.voice_style&&$('vc-style'))$('vc-style').value=d.voice_style;
+    if(d.ok&&(d.bot_name||d.owner_name)){
+      v('id-st',(d.bot_name||'Otto')+' • '+(d.owner_name||'anh Phong'));
+      if($('id-bot'))$('id-bot').value=d.bot_name||'Otto';
+      if($('id-owner'))$('id-owner').value=d.owner_name||'anh Phong';
+    }
   }catch(e){}
 }
 async function setVoice4g(preset){
-  v('log','Đang đổi giọng AI qua 4G...');
+  markVoice(preset);
+  v('log','Đang đổi giọng AI & tạo bản nghe thử...');
   try{
-    const r=await fetch('/remote/brain/voice?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset,preview:true})});
+    const st=$('vc-style')?$('vc-style').value:'natural';
+    const r=await fetch('/remote/brain/voice?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset,voice_style:st,preview:true})});
     const d=await r.json();
-    if(d.ok){markVoice(d.current||preset);v('log','Đã đổi giọng 4G: '+(d.label||preset));}
-    else v('log','Lỗi đổi giọng 4G: '+(d.error||'brain_offline'));
+    if(d.ok){
+      markVoice(d.current||preset);
+      v('log','Đã đổi giọng: '+(d.label||preset)+(d.engine_used?' ['+d.engine_used+']':''));
+      if(d.preview_clip_url)playPreviewUrl(d.preview_clip_url);
+    }else v('log','Lỗi đổi giọng 4G: '+(d.error||'brain_offline'));
   }catch(e){v('log','Lỗi mạng 4G');}
+}
+async function setStyle4g(){
+  const st=$('vc-style')?$('vc-style').value:'natural';
+  v('log','Đang đổi phong cách AI...');
+  try{
+    const r=await fetch('/remote/brain/voice?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({voice_style:st,preview:true})});
+    const d=await r.json();
+    if(d.ok){
+      v('log','Phong cách AI: '+st+(d.engine_used?' ['+d.engine_used+']':''));
+      if(d.preview_clip_url)playPreviewUrl(d.preview_clip_url);
+    }
+  }catch(e){v('log','Lỗi đổi phong cách');}
+}
+async function saveIdentity4g(){
+  const bn=($('id-bot')?$('id-bot').value:'').trim(), on=($('id-owner')?$('id-owner').value:'').trim();
+  v('log','Đang lưu tên Bot & Chủ nhân...');
+  try{
+    const r=await fetch('/remote/brain/identity?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bot_name:bn,owner_name:on,preview:true})});
+    const d=await r.json();
+    if(d.ok){
+      v('id-st',d.bot_name+' • '+d.owner_name);
+      v('log','Đã lưu: '+d.bot_name+' của '+d.owner_name);
+      if(d.preview_clip_url)playPreviewUrl(d.preview_clip_url);
+    }else v('log','Lỗi lưu tên: '+(d.error||'fail'));
+  }catch(e){v('log','Lỗi mạng');}
 }
 sync();loadWeather('hanoi');loadVoices4g();setInterval(sync,4000);
 </script></body></html>"""
@@ -2475,6 +2773,11 @@ async def handle_remote_ai_voice(request: web.Request) -> web.Response:
     music_cmd = str(ai_res.get("music", "") or "")
     act_cmd = str(ai_res.get("action", "") or "")
     is_stop_cmd = (music_cmd == "__stop__") or (act_cmd == "stop")
+    is_new_song = bool(
+        music_cmd
+        and music_cmd not in ("__stop__", "__pause__", "__resume__")
+        and not music_cmd.startswith("__seek__:")
+    )
     has_robot = bool(REMOTE_ROBOTS.get(key) and REMOTE_ROBOTS[key].get("ws") and not REMOTE_ROBOTS[key]["ws"].closed)
     if has_robot:
         if is_stop_cmd:
@@ -2494,8 +2797,15 @@ async def handle_remote_ai_voice(request: web.Request) -> web.Response:
                 ai_res.get("auto_dance", ""),
                 ai_res.get("alarm", ""),
                 ai_res.get("alarm_tone", ""),
+                action_dir=int(ai_res.get("action_dir", 1)),
+                steps=int(ai_res.get("steps", 0)),
+                brightness=int(ai_res.get("brightness", -1)),
+                brightness_delta=int(ai_res.get("brightness_delta", 0)),
+                hud=str(ai_res.get("hud", "") or ""),
+                pomo=str(ai_res.get("pomo", "") or ""),
+                sleep=str(ai_res.get("sleep", "") or ""),
             )
-            if play_on_otto and reply_clip_url and not music_cmd:
+            if play_on_otto and reply_clip_url and not is_new_song:
                 delivered = await _send_robot_ws_fire(key, "/api/music", {"action": "play", "song": reply_clip_url})
             else:
                 delivered = True
@@ -2503,12 +2813,20 @@ async def handle_remote_ai_voice(request: web.Request) -> web.Response:
     return web.json_response(
         {
             "ok": True,
+            "said": ai_res.get("said", ""),
             "reply_text": ai_res.get("reply_text", ""),
             "emotion": "neutral" if is_stop_cmd else ai_res.get("emotion", "happy"),
             "action": "stop" if is_stop_cmd else act_cmd,
+            "action_dir": ai_res.get("action_dir", 1),
             "music": "__stop__" if is_stop_cmd else music_cmd,
+            "hud": ai_res.get("hud", ""),
+            "pomo": ai_res.get("pomo", ""),
             "go_home": is_stop_cmd,
             "voice": ai_res.get("voice", ""),
+            "voice_style": ai_res.get("voice_style", "natural"),
+            "engine_used": ai_res.get("engine_used", ""),
+            "bot_name": ai_res.get("bot_name", "Otto"),
+            "owner_name": ai_res.get("owner_name", "anh Phong"),
             "delivered": delivered,
             "reply_clip_url": reply_clip_url,
             "bytes": len(mp3_bytes) if mp3_bytes else 0,
@@ -2551,6 +2869,8 @@ def create_app() -> web.Application:
     app.router.add_get("/remote/brain/ws", handle_remote_brain_ws)
     app.router.add_get("/remote/brain/voices", handle_remote_brain_voices)
     app.router.add_post("/remote/brain/voice", handle_remote_brain_voice)
+    app.router.add_get("/remote/brain/identity", handle_remote_brain_identity_get)
+    app.router.add_post("/remote/brain/identity", handle_remote_brain_identity_post)
     app.router.add_post("/remote/walkie/send", handle_walkie_send)
     app.router.add_get("/remote/walkie/clip/{clip_id}", handle_walkie_clip)
     app.router.add_post("/remote/walkie/inbox_push", handle_walkie_inbox_push)
@@ -2563,6 +2883,7 @@ def create_app() -> web.Application:
     app.router.add_route("OPTIONS", "/remote/pc_ping", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/brain/voices", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/brain/voice", handle_remote_options)
+    app.router.add_route("OPTIONS", "/remote/brain/identity", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/walkie/send", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/walkie/inbox_push", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/walkie/inbox", handle_remote_options)
@@ -2581,8 +2902,11 @@ def create_app() -> web.Application:
         app.router.add_get("/xiaozhi/v1", brain_mod.handle_ws)
         app.router.add_get("/voices", brain_mod.handle_voices_get)
         app.router.add_post("/voice", brain_mod.handle_voice_post)
+        app.router.add_get("/identity", brain_mod.handle_identity_get)
+        app.router.add_post("/identity", brain_mod.handle_identity_post)
         app.router.add_route("OPTIONS", "/voices", handle_remote_options)
         app.router.add_route("OPTIONS", "/voice", handle_remote_options)
+        app.router.add_route("OPTIONS", "/identity", handle_remote_options)
     return app
 
 
