@@ -3,14 +3,17 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.3.2-00f0ff?style=for-the-badge&labelColor=0f172a" alt="Version" />
+  <a href="https://github.com/ngphong01/otto-youtube-cloud/releases/latest">
+    <img src="https://img.shields.io/badge/Download-OttoStudio.apk%20(v3.3.2)-10b981?style=for-the-badge&logo=android&logoColor=white&labelColor=0f172a" alt="Download APK" />
+  </a>
   <img src="https://img.shields.io/badge/Python-3.12-38bdf8?style=for-the-badge&logo=python&logoColor=white&labelColor=0f172a" alt="Python 3.12" />
   <img src="https://img.shields.io/badge/Docker-Ready-0ea5e9?style=for-the-badge&logo=docker&logoColor=white&labelColor=0f172a" alt="Docker" />
-  <img src="https://img.shields.io/badge/Hardware-ESP32--S3-10b981?style=for-the-badge&logo=espressif&logoColor=white&labelColor=0f172a" alt="ESP32-S3" />
+  <img src="https://img.shields.io/badge/Hardware-ESP32--S3-00f0ff?style=for-the-badge&logo=espressif&logoColor=white&labelColor=0f172a" alt="ESP32-S3" />
   <img src="https://img.shields.io/badge/AI-Gemini%20Super--Brain-818cf8?style=for-the-badge&logo=googlegemini&logoColor=white&labelColor=0f172a" alt="Gemini" />
 </p>
 
 <p align="center">
+  <a href="#tải-ứng-dụng-android">Tải APK</a> •
   <a href="#tính-năng-chính">Tính năng</a> •
   <a href="#kiến-trúc-hệ-thống">Kiến trúc</a> •
   <a href="#api-endpoints">API Endpoints</a> •
@@ -21,6 +24,15 @@
 ---
 
 **Otto Cloud Studio** là máy chủ đám mây hợp nhất 24/7 cho robot **Otto ESP32-S3**, gộp toàn bộ **Siêu Não AI Gemini**, **Cầu phát nhạc đa nguồn (YouTube / SoundCloud / ZingMP3 / JioSaavn / Audius)**, **Bộ đàm gia đình 4G 2 chiều**, **Web điều khiển từ xa**, **Thời tiết Việt Nam (UTC+7)** và **Phân phối APK** trong một container Docker duy nhất.
+
+---
+
+## Tải ứng dụng Android
+
+Tải trực tiếp gói cài đặt **OttoStudio.apk** tại mục [GitHub Releases](https://github.com/ngphong01/otto-youtube-cloud/releases/latest) hoặc tải nhanh 1 chạm:
+
+- **Link GitHub Releases:** [OttoStudio.apk (v3.3.2)](https://github.com/ngphong01/otto-youtube-cloud/releases/latest/download/OttoStudio.apk)
+- **Link Cloud dự phòng:** [https://otto-youtube-cloud.onrender.com/apk](https://otto-youtube-cloud.onrender.com/apk)
 
 ---
 
