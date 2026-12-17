@@ -1412,19 +1412,19 @@ async def handle_remote_status(request: web.Request) -> web.Response:
     bws = bentry.get("ws") if bentry else None
     relay_brain_online = bool(bws is not None and not bws.closed and (now - bentry.get("last_seen", 0)) < 90)
     cloud_brain_online = _embedded_brain_ready()
-    brain_online = relay_brain_online or cloud_brain_online
-    brain_mode = "relay" if relay_brain_online else ("cloud" if cloud_brain_online else "offline")
-    if relay_brain_online and bentry:
-        brain_voice = str(bentry.get("current", ""))
-        brain_style = str(bentry.get("voice_style", "natural"))
-        bot_name = str(bentry.get("bot_name", "Otto"))
-        owner_name = str(bentry.get("owner_name", "anh Phong"))
-    elif EMBEDDED_BRAIN is not None:
+    brain_online = cloud_brain_online or relay_brain_online
+    brain_mode = "cloud" if cloud_brain_online else ("relay" if relay_brain_online else "offline")
+    if EMBEDDED_BRAIN is not None and cloud_brain_online:
         bst = EMBEDDED_BRAIN._build_public_brain_status()
         brain_voice = str(bst.get("current", ""))
         brain_style = str(bst.get("voice_style", "natural"))
         bot_name = str(bst.get("bot_name", "Otto"))
         owner_name = str(bst.get("owner_name", "anh Phong"))
+    elif relay_brain_online and bentry:
+        brain_voice = str(bentry.get("current", ""))
+        brain_style = str(bentry.get("voice_style", "natural"))
+        bot_name = str(bentry.get("bot_name", "Otto"))
+        owner_name = str(bentry.get("owner_name", "anh Phong"))
     else:
         brain_voice = ""
         brain_style = "natural"
@@ -1597,6 +1597,24 @@ async def handle_remote_brain_voices(request: web.Request) -> web.Response:
     key = _check_remote_key(request)
     if not key:
         return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    if EMBEDDED_BRAIN is not None and _embedded_brain_ready():
+        st = EMBEDDED_BRAIN._build_public_brain_status()
+        return web.json_response(
+            {
+                "ok": True,
+                "online": True,
+                "mode": "cloud",
+                "current": st["current"],
+                "voice_style": st["voice_style"],
+                "voice_style_custom": st["voice_style_custom"],
+                "bot_name": st["bot_name"],
+                "owner_name": st["owner_name"],
+                "external_tts": st["external_tts"],
+                "presets": st["presets"],
+                "styles": st["styles"],
+            },
+            headers=_cors_headers(),
+        )
     now = time.time()
     entry = REMOTE_BRAINS.get(key)
     ws = entry.get("ws") if entry else None
@@ -1623,7 +1641,7 @@ async def handle_remote_brain_voices(request: web.Request) -> web.Response:
         return web.json_response(
             {
                 "ok": True,
-                "online": _embedded_brain_ready(),
+                "online": False,
                 "mode": "cloud",
                 "current": st["current"],
                 "voice_style": st["voice_style"],
@@ -1664,72 +1682,85 @@ async def handle_remote_brain_voice(request: web.Request) -> web.Response:
 
     entry = REMOTE_BRAINS.get(key)
     ws = entry.get("ws") if entry else None
+    if EMBEDDED_BRAIN is not None and _embedded_brain_ready():
+        t0 = time.time()
+        updated = EMBEDDED_BRAIN.apply_voice_preset(
+            preset_id=preset or None,
+            voice_style=str(voice_style) if voice_style is not None else None,
+            voice_style_custom=str(voice_style_custom) if voice_style_custom is not None else None,
+            external_tts=external_tts,
+        )
+        if not updated:
+            return web.json_response({"ok": False, "error": "unknown_preset"}, status=400, headers=_cors_headers())
+        cur = updated.get("voice_preset", "turbo")
+        label = EMBEDDED_BRAIN.VOICE_PRESETS.get(cur, {}).get("label", cur)
+        bot_name, owner_name = EMBEDDED_BRAIN.get_identity(updated)
+        if ws is not None and not ws.closed:
+            try:
+                BRAIN_CMD_SEQ += 1
+                m_cmd: dict[str, Any] = {"type": "cmd", "id": f"m{BRAIN_CMD_SEQ}", "action": "set_voice", "preset": cur, "preview": False}
+                if voice_style is not None:
+                    m_cmd["voice_style"] = voice_style
+                if voice_style_custom is not None:
+                    m_cmd["voice_style_custom"] = voice_style_custom
+                if external_tts is not None:
+                    m_cmd["external_tts"] = external_tts
+                await ws.send_str(json.dumps(m_cmd, ensure_ascii=False))
+            except Exception:
+                pass
+        preview_clip_url = ""
+        engine_used = updated.get("tts_provider", "gtts")
+        sample_text = ""
+        delivered_otto = False
+        if preview:
+            http_sess = request.app.get(EMBEDDED_BRAIN.HTTP_SESSION_KEY)
+            if EMBEDDED_BRAIN.ACTIVE_VOICE_PREVIEW_CB is not None:
+                sample_text = f"Chào {owner_name}, em {bot_name} đã đổi sang giọng {label.split('(')[0].strip()} rồi nhé!"
+                try:
+                    asyncio.create_task(EMBEDDED_BRAIN.ACTIVE_VOICE_PREVIEW_CB(sample_text))
+                    delivered_otto = True
+                except Exception:
+                    pass
+            if http_sess is not None:
+                try:
+                    pcm_arr, engine_used, sample_text = await EMBEDDED_BRAIN.synthesize_voice_preview_pcm(http_sess, updated)
+                    if pcm_arr.size > 0:
+                        mp3_b = await asyncio.to_thread(_pcm24k_to_walkie_mp3, pcm_arr.astype("int16").tobytes())
+                        if mp3_b:
+                            cid = _store_walkie_clip(mp3_b)
+                            preview_clip_url = f"{_public_base_url(request)}/remote/walkie/clip/{cid}.mp3"
+                            if play_on_otto and not delivered_otto:
+                                rent = REMOTE_ROBOTS.get(key)
+                                rws = rent.get("ws") if rent else None
+                                rst = rent.get("status", {}) if rent else {}
+                                rmu = rst.get("music") if isinstance(rst, dict) else {}
+                                music_busy = bool(isinstance(rmu, dict) and rmu.get("playing") and not rmu.get("paused"))
+                                if rws is not None and not rws.closed and not music_busy:
+                                    delivered_otto = await _send_robot_ws_fire(
+                                        key, "/api/music", {"action": "play", "song": preview_clip_url}
+                                    )
+                except Exception as exc:
+                    log.warning("Cloud voice preview synth error: %s", exc)
+        return web.json_response(
+            {
+                "ok": True,
+                "mode": "cloud",
+                "current": cur,
+                "label": label,
+                "voice_style": updated.get("voice_style", "natural"),
+                "voice_style_custom": updated.get("voice_style_custom", ""),
+                "external_tts": EMBEDDED_BRAIN._public_external_tts_view(updated.get("external_tts")),
+                "bot_name": bot_name,
+                "owner_name": owner_name,
+                "engine_used": engine_used,
+                "sample_text": sample_text,
+                "preview_clip_url": preview_clip_url,
+                "delivered_otto": delivered_otto,
+                "latency_sec": round(time.time() - t0, 2),
+            },
+            headers=_cors_headers(),
+        )
     if ws is None or ws.closed:
-        if EMBEDDED_BRAIN is not None:
-            t0 = time.time()
-            updated = EMBEDDED_BRAIN.apply_voice_preset(
-                preset_id=preset or None,
-                voice_style=str(voice_style) if voice_style is not None else None,
-                voice_style_custom=str(voice_style_custom) if voice_style_custom is not None else None,
-                external_tts=external_tts,
-            )
-            if not updated:
-                return web.json_response({"ok": False, "error": "unknown_preset"}, status=400, headers=_cors_headers())
-            cur = updated.get("voice_preset", "turbo")
-            label = EMBEDDED_BRAIN.VOICE_PRESETS.get(cur, {}).get("label", cur)
-            bot_name, owner_name = EMBEDDED_BRAIN.get_identity(updated)
-            preview_clip_url = ""
-            engine_used = updated.get("tts_provider", "gtts")
-            sample_text = ""
-            delivered_otto = False
-            if preview:
-                http_sess = request.app.get(EMBEDDED_BRAIN.HTTP_SESSION_KEY)
-                if EMBEDDED_BRAIN.ACTIVE_VOICE_PREVIEW_CB is not None:
-                    sample_text = f"Chào {owner_name}, em {bot_name} đã đổi sang giọng {label.split('(')[0].strip()} rồi nhé!"
-                    try:
-                        asyncio.create_task(EMBEDDED_BRAIN.ACTIVE_VOICE_PREVIEW_CB(sample_text))
-                        delivered_otto = True
-                    except Exception:
-                        pass
-                if http_sess is not None:
-                    try:
-                        pcm_arr, engine_used, sample_text = await EMBEDDED_BRAIN.synthesize_voice_preview_pcm(http_sess, updated)
-                        if pcm_arr.size > 0:
-                            mp3_b = await asyncio.to_thread(_pcm24k_to_walkie_mp3, pcm_arr.astype("int16").tobytes())
-                            if mp3_b:
-                                cid = _store_walkie_clip(mp3_b)
-                                preview_clip_url = f"{_public_base_url(request)}/remote/walkie/clip/{cid}.mp3"
-                                if play_on_otto and not delivered_otto:
-                                    rent = REMOTE_ROBOTS.get(key)
-                                    rws = rent.get("ws") if rent else None
-                                    rst = rent.get("status", {}) if rent else {}
-                                    rmu = rst.get("music") if isinstance(rst, dict) else {}
-                                    music_busy = bool(isinstance(rmu, dict) and rmu.get("playing") and not rmu.get("paused"))
-                                    if rws is not None and not rws.closed and not music_busy:
-                                        delivered_otto = await _send_robot_ws_fire(
-                                            key, "/api/music", {"action": "play", "song": preview_clip_url}
-                                        )
-                    except Exception as exc:
-                        log.warning("Cloud voice preview synth error: %s", exc)
-            return web.json_response(
-                {
-                    "ok": True,
-                    "mode": "cloud",
-                    "current": cur,
-                    "label": label,
-                    "voice_style": updated.get("voice_style", "natural"),
-                    "voice_style_custom": updated.get("voice_style_custom", ""),
-                    "external_tts": EMBEDDED_BRAIN._public_external_tts_view(updated.get("external_tts")),
-                    "bot_name": bot_name,
-                    "owner_name": owner_name,
-                    "engine_used": engine_used,
-                    "sample_text": sample_text,
-                    "preview_clip_url": preview_clip_url,
-                    "delivered_otto": delivered_otto,
-                    "latency_sec": round(time.time() - t0, 2),
-                },
-                headers=_cors_headers(),
-            )
         return web.json_response(
             {"ok": False, "online": False, "error": "brain_offline"},
             status=503,
@@ -1778,6 +1809,12 @@ async def handle_remote_brain_identity_get(request: web.Request) -> web.Response
     key = _check_remote_key(request)
     if not key:
         return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
+    if EMBEDDED_BRAIN is not None and _embedded_brain_ready():
+        bn, on = EMBEDDED_BRAIN.get_identity()
+        return web.json_response(
+            {"ok": True, "mode": "cloud", "bot_name": bn, "owner_name": on},
+            headers=_cors_headers(),
+        )
     now = time.time()
     entry = REMOTE_BRAINS.get(key)
     ws = entry.get("ws") if entry else None
@@ -1790,12 +1827,6 @@ async def handle_remote_brain_identity_get(request: web.Request) -> web.Response
                 "bot_name": entry.get("bot_name", "Otto"),
                 "owner_name": entry.get("owner_name", "anh Phong"),
             },
-            headers=_cors_headers(),
-        )
-    if EMBEDDED_BRAIN is not None:
-        bn, on = EMBEDDED_BRAIN.get_identity()
-        return web.json_response(
-            {"ok": True, "mode": "cloud", "bot_name": bn, "owner_name": on},
             headers=_cors_headers(),
         )
     return web.json_response(
@@ -1820,36 +1851,47 @@ async def handle_remote_brain_identity_post(request: web.Request) -> web.Respons
 
     entry = REMOTE_BRAINS.get(key)
     ws = entry.get("ws") if entry else None
+    if EMBEDDED_BRAIN is not None and _embedded_brain_ready():
+        updated = EMBEDDED_BRAIN.apply_identity(
+            bot_name=str(bot_name) if bot_name is not None else None,
+            owner_name=str(owner_name) if owner_name is not None else None,
+        )
+        bn, on = EMBEDDED_BRAIN.get_identity(updated)
+        if ws is not None and not ws.closed:
+            try:
+                BRAIN_CMD_SEQ += 1
+                await ws.send_str(
+                    json.dumps(
+                        {"type": "cmd", "id": f"mi{BRAIN_CMD_SEQ}", "action": "set_identity", "bot_name": bn, "owner_name": on},
+                        ensure_ascii=False,
+                    )
+                )
+            except Exception:
+                pass
+        preview_clip_url = ""
+        if preview:
+            http_sess = request.app.get(EMBEDDED_BRAIN.HTTP_SESSION_KEY)
+            if http_sess is not None:
+                try:
+                    pcm_arr, _eng, _txt = await EMBEDDED_BRAIN.synthesize_voice_preview_pcm(
+                        http_sess, updated, custom_text=f"Chào {on}, từ giờ em tên là {bn} nhé!"
+                    )
+                    if pcm_arr.size > 0:
+                        mp3_b = await asyncio.to_thread(_pcm24k_to_walkie_mp3, pcm_arr.astype("int16").tobytes())
+                        if mp3_b:
+                            cid = _store_walkie_clip(mp3_b)
+                            preview_clip_url = f"{_public_base_url(request)}/remote/walkie/clip/{cid}.mp3"
+                            rent = REMOTE_ROBOTS.get(key)
+                            rws = rent.get("ws") if rent else None
+                            if rws is not None and not rws.closed:
+                                await _send_robot_ws_fire(key, "/api/music", {"action": "play", "song": preview_clip_url})
+                except Exception:
+                    pass
+        return web.json_response(
+            {"ok": True, "mode": "cloud", "bot_name": bn, "owner_name": on, "preview_clip_url": preview_clip_url},
+            headers=_cors_headers(),
+        )
     if ws is None or ws.closed:
-        if EMBEDDED_BRAIN is not None:
-            updated = EMBEDDED_BRAIN.apply_identity(
-                bot_name=str(bot_name) if bot_name is not None else None,
-                owner_name=str(owner_name) if owner_name is not None else None,
-            )
-            bn, on = EMBEDDED_BRAIN.get_identity(updated)
-            preview_clip_url = ""
-            if preview:
-                http_sess = request.app.get(EMBEDDED_BRAIN.HTTP_SESSION_KEY)
-                if http_sess is not None:
-                    try:
-                        pcm_arr, _eng, _txt = await EMBEDDED_BRAIN.synthesize_voice_preview_pcm(
-                            http_sess, updated, custom_text=f"Chào {on}, từ giờ em tên là {bn} nhé!"
-                        )
-                        if pcm_arr.size > 0:
-                            mp3_b = await asyncio.to_thread(_pcm24k_to_walkie_mp3, pcm_arr.astype("int16").tobytes())
-                            if mp3_b:
-                                cid = _store_walkie_clip(mp3_b)
-                                preview_clip_url = f"{_public_base_url(request)}/remote/walkie/clip/{cid}.mp3"
-                                rent = REMOTE_ROBOTS.get(key)
-                                rws = rent.get("ws") if rent else None
-                                if rws is not None and not rws.closed:
-                                    await _send_robot_ws_fire(key, "/api/music", {"action": "play", "song": preview_clip_url})
-                    except Exception:
-                        pass
-            return web.json_response(
-                {"ok": True, "mode": "cloud", "bot_name": bn, "owner_name": on, "preview_clip_url": preview_clip_url},
-                headers=_cors_headers(),
-            )
         return web.json_response({"ok": False, "error": "brain_offline"}, status=503, headers=_cors_headers())
 
     BRAIN_CMD_SEQ += 1
