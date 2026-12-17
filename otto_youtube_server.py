@@ -1,21 +1,3 @@
-"""Otto Multi-Source Cloud & PC Music Bridge Server.
-
-Fast, resilient Xiaozhi-compatible HTTP MP3 music server for Otto ESP32-S3 Robot:
-- Warm in-process yt-dlp (zero subprocess startup delay on low-CPU Free Cloud tiers!)
-- Automatic 4-engine waterfall so playback NEVER fails even on cloud datacenter IPs:
-    1. YouTube (yt-dlp -> direct audio stream transcoded via ffmpeg to 44100 Hz 128 kbps MP3)
-    2. JioSaavn Official Studio Global Catalog (40M+ US-UK, K-Pop, Pop, EDM studio tracks -> ffmpeg MP3)
-    3. ZingMP3 v2 Direct (Vietnamese V-Pop / K-Pop / US-UK 128 kbps MP3)
-    4. Audius Global 320 kbps MP3 (Remix, EDM, Lo-Fi, Hip-Hop, Indie)
-- Endpoints:
-    GET / & GET /health
-    GET /stream_pcm?song=<query>&artist=<artist>
-    GET /play?v=<video_id>          (YouTube MP3 transcode)
-    GET /proxy?id=<cache_token>     (Transcodes any M4A/AAC/MP3 source to clean 44100Hz 128k MP3)
-    GET /diag?q=<query>             (Live source diagnostics)
-    GET /apk                        (Downloads local OttoStudio.apk when running on PC)
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -90,7 +72,6 @@ def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: flo
 
 
 class _IPv4HTTPSConnection(http.client.HTTPSConnection):
-    """Force IPv4 sockets so IPv4-locked googlevideo.com tokens never get 403 on dual-stack IPv6 ISPs."""
 
     def connect(self) -> None:
         err: OSError | None = None
@@ -160,7 +141,6 @@ def _tokenize_match(text: str) -> list[str]:
 
 
 def _match_score(query: str, title: str, artist: str = "") -> float:
-    """Compute strict relevance score in [0.0, 1.0] so wrong random songs are rejected."""
     q_norm = _strip_accents_lower(query)
     t_norm = _strip_accents_lower(title)
     c_norm = _strip_accents_lower(f"{title} {artist}")
@@ -181,13 +161,10 @@ def _match_score(query: str, title: str, artist: str = "") -> float:
     recall_title = hit_title / len(q_toks)
     prec_title = hit_title / max(1, len(t_toks))
     score = 0.55 * recall_all + 0.30 * recall_title + 0.15 * prec_title
-    # Penalize if NONE of the candidate title tokens match the query at all
     if hit_title == 0:
         score *= 0.35
     return round(min(1.0, score), 3)
 
-
-# ---------- Source 1: Warm In-Process YouTube (yt-dlp, tv_embedded first!) ----------
 
 def _yt_extract_stream(query_or_vid: str, is_vid: bool = False) -> dict[str, Any] | None:
     target = f"https://www.youtube.com/watch?v={query_or_vid}" if is_vid else f"ytsearch1:{query_or_vid}"
@@ -239,8 +216,6 @@ def _yt_extract_stream(query_or_vid: str, is_vid: bool = False) -> dict[str, Any
     return None
 
 
-# ---------- Source 1b: SoundCloud (V-Pop, Remixes, TikTok, Global — no YT IP block!) ----------
-
 def _search_soundcloud(query: str) -> dict[str, Any] | None:
     opts = {
         "quiet": True,
@@ -259,7 +234,6 @@ def _search_soundcloud(query: str) -> dict[str, Any] | None:
                 dur = int(e.get("duration") or 0)
                 eurl = str(e.get("url") or "")
                 eurl_low = eurl.lower()
-                # Skip SoundCloud Go+ 30s previews or very short clips
                 if dur < 35 or "/preview/" in eurl_low or "preview_mp3" in eurl_low:
                     continue
                 title = str(e.get("title") or "")
@@ -281,8 +255,6 @@ def _search_soundcloud(query: str) -> dict[str, Any] | None:
         log.info("SoundCloud skipped: %s", str(exc)[:120])
     return None
 
-
-# ---------- Source 2: JioSaavn Official Studio Global Catalog ----------
 
 def _search_jiosaavn(query: str) -> dict[str, Any] | None:
     try:
@@ -324,8 +296,6 @@ def _search_jiosaavn(query: str) -> dict[str, Any] | None:
         log.info("JioSaavn skipped: %s", str(exc)[:120])
     return None
 
-
-# ---------- Source 3: ZingMP3 v2 (Vietnamese + Global) ----------
 
 def _get_zing_cookie() -> str:
     global _ZING_COOKIE
@@ -395,8 +365,6 @@ def _search_zingmp3(query: str) -> dict[str, Any] | None:
         log.info("ZingMP3 skipped: %s", str(exc)[:120])
     return None
 
-
-# ---------- Source 4: Audius Global 320kbps MP3 ----------
 
 def _search_audius(query: str) -> dict[str, Any] | None:
     try:
@@ -468,9 +436,7 @@ def _fetch_yt_oembed(vid: str) -> tuple[str, str] | None:
 
 
 async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[str, Any] | None:
-    """Resolve exact YouTube video audio OR race music catalogs with strict relevance scoring."""
     def _wrap(res: dict[str, Any], override_title: str = "") -> dict[str, Any]:
-        # Always proxy through /proxy?id=... so ALL tracks get Studio Micro-Speaker EQ + ?ss= instant seeking!
         tok = secrets.token_hex(6)
         hdrs = dict(res.get("http_headers") or {})
         PROXY_URL_CACHE[tok] = (time.time(), res["direct_url"], hdrs)
@@ -484,7 +450,6 @@ async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[s
             "seekable": True,
         }
 
-    # 0. Direct YouTube Link support (youtube.com/watch?v=..., youtu.be/..., music.youtube.com/..., shorts/...)
     yt_vid = _extract_youtube_id(query)
     if yt_vid:
         log.info("Detected YouTube link video_id=%s", yt_vid)
@@ -499,7 +464,6 @@ async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[s
             log.info("YouTube DIRECT exact audio extracted for %s -> %s", yt_vid, yt_r.get("title"))
             return _wrap(yt_r)
 
-        # Fallback ONLY if Render datacenter IP is bot-blocked: match exact title with STRICT similarity >= 0.42!
         try:
             oe = await asyncio.wait_for(oe_task, timeout=2.5)
         except Exception:
@@ -547,12 +511,10 @@ async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[s
             if not res:
                 continue
             sc = float(res.get("match_score", 0.0))
-            # Slight preference for ZingMP3 / SoundCloud on Vietnamese queries
             eff = sc + (0.06 if (has_vn and name in ("zingmp3", "soundcloud")) else 0.0)
             if eff > best_score:
                 best_score = eff
                 best_res = res
-            # Fast-return immediately on a strong high-confidence match!
             if sc >= 0.72 and (not has_vn or name in ("zingmp3", "soundcloud")):
                 for p in pending:
                     p.cancel()
@@ -575,8 +537,6 @@ async def _resolve_best_song_async(query: str, min_score: float = 0.0) -> dict[s
             return _wrap(yt_r)
     return None
 
-
-# ---------- HTTP Handlers ----------
 
 async def handle_health(_request: web.Request) -> web.Response:
     brain_key_ok = False
@@ -673,13 +633,11 @@ def _download_googlevideo_cached(
     extra_headers: dict[str, str] | None = None,
     max_cache_bytes: int = 8 * 1024 * 1024,
 ) -> str | None:
-    """Download short/normal YouTube googlevideo audio (<=8MB) into local temp cache; longer mixes stream live via pipe."""
     now = time.time()
     cached = LOCAL_MEDIA_CACHE.get(cache_key)
     if cached and (now - cached[0]) < URL_TTL_SEC and os.path.isfile(cached[1]) and os.path.getsize(cached[1]) > 4096:
         return cached[1]
 
-    # Evict old cached files (keep max 12 files)
     if len(LOCAL_MEDIA_CACHE) >= 12:
         oldest_k = min(LOCAL_MEDIA_CACHE, key=lambda k: LOCAL_MEDIA_CACHE[k][0])
         _, old_p = LOCAL_MEDIA_CACHE.pop(oldest_k, (0.0, ""))
@@ -765,7 +723,6 @@ def _fetch_googlevideo_range(
     span: int,
     extra_headers: dict[str, str] | None = None,
 ) -> tuple[bytes, int | None, int]:
-    """Fetch one IPv4 Range chunk from googlevideo.com without 403."""
     hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     if extra_headers:
         hdr.update(extra_headers)
@@ -789,7 +746,6 @@ async def _feed_googlevideo_to_stdin(
     stdin: asyncio.StreamWriter,
     label: str,
 ) -> None:
-    """Stream arbitrary-length YouTube googlevideo audio into ffmpeg pipe:0 via IPv4 Range chunks."""
     offset = 0
     total_len: int | None = None
     span = 512 * 1024
@@ -825,7 +781,6 @@ async def _feed_googlevideo_to_stdin(
 
 
 class RawStreamResponse(web.StreamResponse):
-    """Non-chunked HTTP/1.1 Connection: close stream (avoids ESP32 esp-ml307 chunked CRLF early-EOF bug)."""
     _length_check = False
 
 
@@ -935,8 +890,8 @@ async def _stream_ffmpeg_mp3(
     await resp.prepare(request)
 
     total_sent = 0
-    burst_bytes = 96 * 1024       # Fast 96KB burst (~6s audio) -> instant playback start!
-    pace_bps = 18 * 1024          # Steady 18KB/s pacing (~1.125x of 128kbps MP3) keeps 256KB buffer smooth
+    burst_bytes = 96 * 1024
+    pace_bps = 18 * 1024
     pace_t0 = 0.0
     try:
         assert proc.stdout is not None
@@ -1064,11 +1019,6 @@ def _public_base_url(request: web.Request) -> str:
 
 
 def _transcode_to_walkie_mp3(raw_audio: bytes) -> bytes | None:
-    """Transcode any recorded audio (M4A/MP4/WAV/OGG/WebM/MP3) to crystal-clear 44.1kHz mono MP3.
-
-    Writes input to a temp file so seekable containers (Android MediaRecorder M4A with trailing moov atom)
-    always decode reliably, and appends 350ms trailing silence so ESP32 never clips the final syllable.
-    """
     if not raw_audio or len(raw_audio) < 64:
         return None
     flt = (
@@ -1109,7 +1059,6 @@ def _transcode_to_walkie_mp3(raw_audio: bytes) -> bytes | None:
 
 
 def _transcode_to_wav_8k(raw_audio: bytes) -> bytes | None:
-    """Decode any phone recording (M4A/MP4/WAV/OGG/WebM) into compact 8kHz mono PCM16 WAV for Gemini AI."""
     if not raw_audio or len(raw_audio) < 64:
         return None
     tmp_path = ""
@@ -1142,7 +1091,6 @@ def _transcode_to_wav_8k(raw_audio: bytes) -> bytes | None:
 
 
 def _pcm24k_to_walkie_mp3(pcm_bytes: bytes) -> bytes | None:
-    """Encode 24kHz mono s16le TTS PCM into crisp 44.1kHz mono 128k MP3 with 350ms tail padding."""
     if not pcm_bytes or len(pcm_bytes) < 640:
         return None
     flt = (
@@ -1233,7 +1181,6 @@ def _embedded_brain_ready() -> bool:
 
 
 def _init_embedded_brain() -> Any:
-    """Mount otto_brain_server.py in-process in Unified Cloud mode (Render / Docker / OTTO_EMBED_BRAIN=1)."""
     global EMBEDDED_BRAIN
     if EMBEDDED_BRAIN is not None:
         return EMBEDDED_BRAIN
@@ -1308,7 +1255,6 @@ def _current_mic_state(key: str) -> str:
         bst = str(bentry.get("mic_state", "idle"))
         if bst != "idle":
             return bst
-    # Report brief "connecting" right after /api/chat open so Android knows command is in flight
     if LAST_CHAT_CMD_ACTION.get(key) in ("open", "toggle") and (now - LAST_CHAT_CMD_TS.get(key, 0.0)) < 4.0:
         return "connecting"
     return "idle"
@@ -1690,7 +1636,6 @@ async def handle_remote_cmd(request: web.Request) -> web.Response:
     if not path.startswith("/api/"):
         return web.json_response({"ok": False, "error": "invalid_path"}, status=400, headers=_cors_headers())
 
-    # Enforce exclusive single-controller lock when active (allow read-only dance listing)
     is_readonly = (path == "/api/dances" and isinstance(body, dict) and body.get("action") in ("list", "get"))
     lk = _get_active_lock(key)
     client_id = str(payload.get("client_id") or request.headers.get("X-Client-Id") or "").strip()
@@ -1940,7 +1885,7 @@ async function sync(){
     const pcP=$('pill-pc'),brP=$('pill-br');
     pcP.textContent='PC Nhạc :5005: '+(d.pc_music_online?'ONLINE':'OFF');
     pcP.className='pill '+(d.pc_music_online?'ok':'bad');
-    brP.textContent='Siêu Não :8000: '+(d.brain_online?'ONLINE':'OFF');
+    brP.textContent=d.brain_mode==='cloud'?'Siêu Não: Cloud 24/7':('Siêu Não :8000: '+(d.brain_online?'ONLINE':'OFF'));
     brP.className='pill '+(d.brain_online?'ok':'bad');
     v('vc-st',d.brain_online?('ONLINE'+(d.brain_voice?' • '+d.brain_voice:'')):'PC Brain OFF');
     if(d.brain_voice)markVoice(d.brain_voice);
@@ -2044,8 +1989,6 @@ async def handle_remote_ui(_request: web.Request) -> web.Response:
     return web.Response(text=REMOTE_WEB_HTML, content_type="text/html", charset="utf-8")
 
 
-# ---------- Accurate Vietnam Weather API (Open-Meteo, UTC+7) ----------
-
 VN_CITIES: dict[str, tuple[str, float, float]] = {
     "hanoi": ("Hà Nội", 21.0285, 105.8542),
     "ha noi": ("Hà Nội", 21.0285, 105.8542),
@@ -2148,7 +2091,6 @@ def _fetch_vn_weather_sync(city_raw: str) -> dict[str, Any]:
     is_day = int(cur.get("is_day", 1))
     desc, icon = _wmo_vi(code, is_day)
 
-    # Vietnam UTC+7 formatted clock
     vn_ts = time.time() + 7 * 3600
     gt = time.gmtime(vn_ts)
     wdays = ["CN", "T2", "T3", "T4", "T5", "T6", "T7"]
@@ -2166,7 +2108,6 @@ def _fetch_vn_weather_sync(city_raw: str) -> dict[str, Any]:
         dd_str = days_t[i]
         try:
             y, mo, da = [int(x) for x in dd_str.split("-")]
-            # Compute weekday
             import datetime as _dt
             wd = wdays[(_dt.date(y, mo, da).weekday() + 1) % 7]
             lbl = "Hôm nay" if i == 0 else f"{wd} {da:02d}/{mo:02d}"
@@ -2243,7 +2184,6 @@ def _http_ping_sync(url: str, method: str = "GET", timeout: float = 6.0) -> None
 
 
 async def _pc_cloud_keepalive_loop() -> None:
-    """When running on home PC (not Render), keep Render warm (600s) and report PC Music online (120s)."""
     cloud_url = os.environ.get("OTTO_CLOUD_URL", "https://otto-youtube-cloud.onrender.com").rstrip("/")
     health_url = f"{cloud_url}/health"
     ping_url = f"{cloud_url}/remote/pc_ping?key={urllib.parse.quote(REMOTE_KEY)}"
@@ -2261,7 +2201,6 @@ async def _pc_cloud_keepalive_loop() -> None:
 
 
 async def _prewarm_popular_songs(app: web.Application) -> None:
-    """Pre-warm top quick-play songs + Hanoi weather on startup for 0ms instant playback!"""
     async def _job():
         await asyncio.sleep(2.0)
         for q in ("Shape of You", "Lạc Trôi", "Em Của Ngày Hôm Qua", "See Tình", "Faded Alan Walker"):
@@ -2308,7 +2247,6 @@ async def _on_cleanup(app: web.Application) -> None:
 
 
 async def handle_walkie_send(request: web.Request) -> web.Response:
-    """Receive Dad's real recorded voice (4G/LAN), transcode to MP3, and play directly on Otto at home."""
     key = _check_remote_key(request)
     if not key:
         return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
@@ -2386,7 +2324,6 @@ async def handle_walkie_clip(request: web.Request) -> web.Response:
 
 
 async def handle_walkie_inbox_push(request: web.Request) -> web.Response:
-    """Receive child's real voice message from Super-Brain and store in Dad's 4G Walkie Inbox."""
     key = _check_remote_key(request)
     if not key:
         return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
@@ -2441,7 +2378,6 @@ async def handle_walkie_inbox_get(request: web.Request) -> web.Response:
 
 
 async def handle_remote_ai_voice(request: web.Request) -> web.Response:
-    """Remote 4G AI Voice Chat: phone mic M4A -> Cloud Gemini AI -> Otto AI voice MP3 + actions on Otto."""
     key = _check_remote_key(request)
     if not key:
         return web.json_response({"ok": False, "error": "invalid_key"}, status=403, headers=_cors_headers())
@@ -2495,8 +2431,6 @@ async def handle_remote_ai_voice(request: web.Request) -> web.Response:
     has_robot = bool(REMOTE_ROBOTS.get(key) and REMOTE_ROBOTS[key].get("ws") and not REMOTE_ROBOTS[key]["ws"].closed)
     if has_robot:
         if is_stop_cmd:
-            # Stop ALL media & dancing cleanly and return Otto LCD straight to Home (Mặt EMO)!
-            # CRITICAL: NEVER re-open /api/music play after a stop command!
             await _send_robot_ws_fire(key, "/api/action", {"action": "stop"})
             delivered = await _send_robot_ws_fire(key, "/api/music", {"action": "stop"})
             await _send_robot_ws_fire(key, "/api/soul", {"display_mode": 0})
@@ -2514,7 +2448,6 @@ async def handle_remote_ai_voice(request: web.Request) -> web.Response:
                 ai_res.get("alarm", ""),
                 ai_res.get("alarm_tone", ""),
             )
-            # Play Otto's spoken AI reply on Otto's speaker (unless user explicitly asked Otto to play a music track)
             if play_on_otto and reply_clip_url and not music_cmd:
                 delivered = await _send_robot_ws_fire(key, "/api/music", {"action": "play", "song": reply_clip_url})
             else:
@@ -2589,7 +2522,6 @@ def create_app() -> web.Application:
     app.router.add_route("OPTIONS", "/remote/walkie/clear", handle_remote_options)
     app.router.add_route("OPTIONS", "/remote/ai_voice", handle_remote_options)
 
-    # Unified Cloud Mode (Phương án 1): mount Super-Brain OTA & Xiaozhi Opus WebSocket directly!
     brain_mod = _init_embedded_brain()
     if brain_mod is not None:
         app.on_startup.append(brain_mod.on_startup)

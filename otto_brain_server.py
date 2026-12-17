@@ -1,14 +1,3 @@
-"""Otto Local Super-Brain Server (Xiaozhi OTA + WebSocket Opus Protocol, Port 8000).
-
-Upgrades Otto's AI brain & voice with:
-- Unified Bilingual Vietnamese + English Audio Understanding & Witty LLM via Gemini 2.5 Flash
-  (processes raw voice directly — zero separate STT drift, zero robotic "ngố" replies)
-- Expressive Neural TTS via Gemini 2.5 Flash Preview TTS (24kHz natural VN+EN voices: Aoede/Puck/Kore/Zephyr)
-  with automatic zero-key Google TTS fallback
-- Real-time Opus 60ms WebSocket streaming (PyAV libopus) + instant barge-in abort support
-- Automatic emotion sync (EMO eyes+mouth) + direct dance/music trigger to Otto Web Studio
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -32,10 +21,10 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 try:
-    import av  # type: ignore
+    import av
     HAS_PYAV = True
 except ImportError:
-    av = None  # type: ignore
+    av = None
     HAS_PYAV = False
 import edge_tts
 import numpy as np
@@ -56,7 +45,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "robot_ip": "192.168.1.131",
     "gemini_api_key": "",
     "llm_model": "gemini-3.1-flash-lite",
-    "tts_provider": "gtts",  # gtts (0.22s turbo!) | gemini (3.8-flash-lite-tts) | edge
+    "tts_provider": "gtts",
     "edge_voice_vi": "vi-VN-HoaiMyNeural",
     "edge_voice_en": "en-US-JennyNeural",
     "gemini_tts_model": "gemini-3.8-flash-lite-tts",
@@ -217,8 +206,6 @@ def load_config() -> dict[str, Any]:
     return cfg
 
 
-# ---------- Opus <-> PCM Audio Codec Helpers (PyAV or native ctypes libopus + ffmpeg) ----------
-
 _LIBOPUS_CACHE: Any = None
 _OPUS_APPLICATION_VOIP = 2048
 _OPUS_SET_BITRATE_REQUEST = 4002
@@ -296,7 +283,6 @@ def _load_libopus() -> Any:
 
 
 class OpusStreamDecoder:
-    """Decodes raw 16kHz mono Opus frames from ESP32 into int16 PCM arrays."""
 
     def __init__(self, sample_rate: int = 16000) -> None:
         self.sample_rate = sample_rate
@@ -314,7 +300,7 @@ class OpusStreamDecoder:
             if not st or err.value != 0:
                 raise RuntimeError(f"opus_decoder_create failed: err={err.value}")
             self._dec = st
-            self._max_samples = sample_rate * 120 // 1000  # up to 120ms per packet
+            self._max_samples = sample_rate * 120 // 1000
             self._pcm_buf = (ctypes.c_int16 * self._max_samples)()
 
     def __del__(self) -> None:
@@ -352,24 +338,21 @@ class OpusStreamDecoder:
 
 
 def trim_silence_pcm(pcm: np.ndarray, sample_rate: int = 24000, thresh: int = 160) -> np.ndarray:
-    """Trim dead MP3/TTS leading & trailing silence so speech starts ~180ms sooner and flows gaplessly."""
     if pcm.size < 480:
         return pcm
     idx = np.flatnonzero(np.abs(pcm) > thresh)
     if idx.size == 0:
         return pcm
-    pad = int(sample_rate * 0.03)  # 30ms soft edge
+    pad = int(sample_rate * 0.03)
     start = max(0, int(idx[0]) - pad)
     end = min(pcm.size, int(idx[-1]) + pad)
     return pcm[start:end].copy()
 
 
 def apply_voice_dsp_pcm(pcm: np.ndarray, pitch_ratio: float, sample_rate: int = 24000) -> np.ndarray:
-    """Instant local micro-speaker voice mastering + optional pitch/timbre shift via ffmpeg."""
     if pcm.size == 0:
         return pcm
     try:
-        # Clean micro-speaker voice polish: remove sub-bass rattle (<115Hz), add warm vocal clarity, tame 4.5kHz harshness
         base_eq = "highpass=f=115,equalizer=f=240:t=q:w=1.2:g=2.4,equalizer=f=2400:t=q:w=1.1:g=1.4,equalizer=f=4800:t=q:w=1.3:g=-2.0,lowpass=f=10500,alimiter=limit=0.90"
         if abs(pitch_ratio - 1.0) >= 0.02:
             atempo = max(0.5, min(2.0, 1.0 / pitch_ratio))
@@ -396,7 +379,6 @@ def apply_voice_dsp_pcm(pcm: np.ndarray, pitch_ratio: float, sample_rate: int = 
 
 
 class OpusStreamEncoder:
-    """Continuous single-instance libopus encoder for gapless multi-clause streaming."""
 
     def __init__(self, sample_rate: int = 24000, frame_ms: int = 60, bitrate: int = 32000) -> None:
         self.sample_rate = sample_rate
@@ -488,7 +470,6 @@ def encode_pcm_to_opus_frames(
     frame_ms: int = 60,
     bitrate: int = 32000,
 ) -> list[bytes]:
-    """Encode 1D int16 mono PCM array into Xiaozhi-compatible 60ms raw Opus frames."""
     if pcm.size == 0:
         return []
     enc = OpusStreamEncoder(sample_rate=sample_rate, frame_ms=frame_ms, bitrate=bitrate)
@@ -498,7 +479,6 @@ def encode_pcm_to_opus_frames(
 
 
 def decode_audio_bytes_to_pcm(audio_bytes: bytes, target_rate: int = 24000) -> np.ndarray:
-    """Decode MP3/WAV/OGG bytes into 1D int16 mono PCM at target_rate."""
     if not audio_bytes:
         return np.zeros(0, dtype=np.int16)
     if HAS_PYAV:
@@ -541,8 +521,6 @@ def pcm16_to_wav_bytes(pcm: np.ndarray, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-# ---------- Gemini Multimodal Brain & Neural TTS ----------
-
 STREAM_SYS_PROMPT = (
     "Bạn là Otto, robot để bàn của anh Phong: lanh lợi, dí dỏm, nói chuyện 1:1 như chiến hữu thân thiết, KHÔNG lên lớp đạo đức. "
     "Song ngữ Việt-Anh: nói tiếng Việt đáp tiếng Việt, nói tiếng Anh đáp tiếng Anh. "
@@ -582,7 +560,6 @@ def normalize_music_cmd(val: str) -> str:
 
 
 def infer_stop_music_intent(meta: dict[str, Any], reply_text: str) -> None:
-    """Safety net: if Gemini confirmed stopping music or issued act=stop while acknowledging music stop, enforce __stop__."""
     if meta.get("music") == "__stop__":
         if not meta.get("action"):
             meta["action"] = "stop"
@@ -599,7 +576,6 @@ def infer_stop_music_intent(meta: dict[str, Any], reply_text: str) -> None:
         meta["music"] = "__stop__"
         meta["action"] = "stop"
     elif meta.get("action") == "stop":
-        # If robot is currently playing/paused music and user said "dừng lại", stop music too!
         st = CLOUD_STATUS_HOOK() if CLOUD_STATUS_HOOK is not None else None
         if isinstance(st, dict):
             mu = st.get("music") or {}
@@ -630,7 +606,6 @@ def parse_stream_meta(header_line: str) -> dict[str, Any]:
         return meta
     m = re.search(r"\[([^\]]+)\]", raw)
     body = m.group(1) if m else raw
-    # Extract key=value pairs (music/wmsg can contain spaces until next known key or end)
     kv_re = re.compile(
         r"\b(emo|lang|act|music|vol|dance|voice|alarm|tone|walkie|wmsg|end)\s*=\s*([^\]]+?)"
         r"(?=\s+\b(?:emo|lang|act|music|vol|dance|voice|alarm|tone|walkie|wmsg|end)\s*=|$)",
@@ -691,7 +666,6 @@ async def stream_gemini_audio_brain(
     on_clause,
     abort_event: asyncio.Event,
 ) -> tuple[dict[str, Any], str, float]:
-    """Stream Gemini audio reply via SSE and emit spoken clauses in real time (<1.5s TTFA!)."""
     t0 = time.time()
     api_key = cfg.get("gemini_api_key", "").strip()
     if not api_key or "FakeKey" in api_key:
@@ -813,7 +787,6 @@ async def stream_gemini_audio_brain(
                                 await on_meta(meta)
                                 return meta, "", first_tok_sec
                             elif len(header_buf) > 120 and "[" not in header_buf:
-                                # Fallback if model skipped header tag
                                 meta = parse_stream_meta("[emo=happy lang=vi]")
                                 await on_meta(meta)
                                 clause_buf += header_buf
@@ -822,7 +795,6 @@ async def stream_gemini_audio_brain(
                         else:
                             clause_buf += tok
                             await _flush_clauses(force=False)
-                # Stream finished cleanly
                 if meta is None:
                     if "IGNORE" in header_buf.upper() or not header_buf.strip():
                         meta = parse_stream_meta("[IGNORE]")
@@ -1136,7 +1108,6 @@ async def synthesize_speech_pcm(
     pcm: np.ndarray | None = None
     if provider == "gemini":
         pcm = await synthesize_gemini_tts_pcm(session, cfg, text)
-        # If Gemini 429/error -> clean fallback keeping male/female feel
         if pcm is None or pcm.size == 0:
             v = str(cfg.get("gemini_tts_voice", "")).lower()
             pitch_ratio = 0.78 if v in ("puck", "charon", "fenrir") else 1.0
@@ -1161,8 +1132,6 @@ async def synthesize_speech_opus(
         return []
     return await asyncio.to_thread(encode_pcm_to_opus_frames, pcm, 24000, 60, 32000)
 
-
-# ---------- HTTP & WebSocket Handlers ----------
 
 async def handle_health(request: web.Request) -> web.Response:
     cfg = load_config()
@@ -1219,7 +1188,6 @@ async def handle_brain_options(_request: web.Request) -> web.Response:
 
 
 def _build_public_brain_status() -> dict[str, Any]:
-    """Return ONLY safe public voice preset metadata (never API keys or raw config.json)."""
     cfg = load_config()
     cur = cfg.get("voice_preset", "turbo")
     if cur == "hoaimy":
@@ -1270,7 +1238,6 @@ async def handle_voice_post(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "unknown_preset"}, status=400, headers=_brain_cors())
     cur = updated["voice_preset"]
     label = VOICE_PRESETS[cur]["label"]
-    # Play a quick 1-second live sample in the new voice on Otto if connected!
     if ACTIVE_VOICE_PREVIEW_CB is not None and body.get("preview", True):
         try:
             asyncio.create_task(ACTIVE_VOICE_PREVIEW_CB(f"Em đã đổi sang giọng {label.split('(')[0].strip()} rồi anh Phong nhé!"))
@@ -1282,9 +1249,9 @@ async def handle_voice_post(request: web.Request) -> web.Response:
 
 LAST_OTA_BY_IP: dict[str, float] = {}
 EMBEDDED_IN_CLOUD: bool = False
-CLOUD_DISPATCH_HOOK: Any = None   # async def(path: str, body: dict) -> dict | None
-CLOUD_STATUS_HOOK: Any = None     # def() -> dict | None
-WALKIE_INBOX_HOOK: Any = None     # async def(wav_bytes: bytes, text: str, sender: str) -> bool
+CLOUD_DISPATCH_HOOK: Any = None
+CLOUD_STATUS_HOOK: Any = None
+WALKIE_INBOX_HOOK: Any = None
 
 
 async def handle_ota(request: web.Request) -> web.Response:
@@ -1462,7 +1429,6 @@ async def process_remote_audio_turn(
     session: aiohttp.ClientSession,
     wav_bytes: bytes,
 ) -> dict[str, Any]:
-    """Process a 1-turn voice chat sent from a remote phone mic (8kHz WAV -> Gemini AI -> 24kHz PCM + robot commands)."""
     cfg_now = load_config()
     t0 = time.time()
     abort_ev = asyncio.Event()
@@ -1545,10 +1511,9 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     http_session: aiohttp.ClientSession = request.app[HTTP_SESSION_KEY]
     log.info("WebSocket connected: session=%s peer=%s", session_id, robot_ip)
 
-    # Check if Otto just booted (OTA check < 25s ago) and whether music is paused / hands_free is enabled
     just_booted = (time.time() - LAST_OTA_BY_IP.get(robot_ip, 0.0)) < 25.0
     if just_booted:
-        LAST_OTA_BY_IP[robot_ip] = 0.0  # Greet once per boot
+        LAST_OTA_BY_IP[robot_ip] = 0.0
     boot_greeted = False
     robot_hands_free = bool(cfg.get("hands_free", True))
     music_paused = False
@@ -1650,7 +1615,6 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         _set_mic_state("thinking", session_id)
         await send_json({"type": "llm", "emotion": "thinking", "text": "..."})
 
-        # Downsample 16kHz -> 8kHz (half upload bytes -> instant Gemini audio decode!)
         pcm_8k = raw_pcm[::2]
         wav_bytes = await asyncio.to_thread(pcm16_to_wav_bytes, pcm_8k, 8000)
 
@@ -1850,7 +1814,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         speech_frames = 0
         silence_frames = 0
         idle_frames = 0
-        if full_pcm.size < 3200:  # < 200ms audio -> ignore accidental blip
+        if full_pcm.size < 3200:
             return
         if active_reply_task and not active_reply_task.done():
             abort_event.set()
@@ -1937,23 +1901,19 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                 elif speech_detected:
                     pcm_chunks.append(pcm)
                     silence_frames += 1
-                    # ~300ms silence (5 x 60ms frames) after speech -> razor-fast 1:1 response!
                     if speech_frames >= min_speech and silence_frames >= 5:
                         listening = False
                         flush_and_respond()
                 else:
-                    # Keep 300ms rolling pre-roll so the first syllable is never clipped
                     pcm_chunks.append(pcm)
                     if len(pcm_chunks) > 5:
                         pcm_chunks = pcm_chunks[-5:]
                     idle_frames += 1
-                    # Only auto-close on silence when music is paused (to resume music) OR hands-free is OFF!
                     if (music_paused or not robot_hands_free) and idle_frames >= 120:
                         listening = False
                         log.info("Idle silence timeout (7.2s) -> closing WS cleanly (music_paused=%s)", music_paused)
                         await ws.close()
                         break
-                # Safety cap at 12 seconds per utterance once speaking
                 if speech_detected and len(pcm_chunks) >= 200:
                     listening = False
                     flush_and_respond()
@@ -1977,7 +1937,6 @@ BRAIN_RELAY_TASK_KEY = web.AppKey("brain_relay_task", asyncio.Task)
 
 
 async def _tls_keepalive_loop(session: aiohttp.ClientSession) -> None:
-    """Keep TLS sockets to Gemini & Google TTS permanently warm so first turn is ~1.1s instead of 4.5s."""
     while True:
         try:
             async with session.get("https://generativelanguage.googleapis.com/", timeout=aiohttp.ClientTimeout(total=4)) as r:
@@ -1993,7 +1952,6 @@ async def _tls_keepalive_loop(session: aiohttp.ClientSession) -> None:
 
 
 async def _cloud_brain_relay_loop(session: aiohttp.ClientSession) -> None:
-    """Outbound WSS relay to Render Cloud for 4G voice preset switching (zero secrets exposed)."""
     global ACTIVE_BRAIN_RELAY_WS
     remote_key = os.environ.get("OTTO_REMOTE_KEY", "phong-otto").strip() or "phong-otto"
     cloud_base = os.environ.get("OTTO_CLOUD_URL", "https://otto-youtube-cloud.onrender.com").rstrip("/")
