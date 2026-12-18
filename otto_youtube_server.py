@@ -2233,6 +2233,36 @@ input[type=range]{width:100%;accent-color:var(--cy);margin:4px 0}
 </div>
 
 <div class="card">
+  <div class="chd"><h3>Trí tuệ Phản biện &amp; Nhại Giọng Chủ Nhân</h3><span class="bdg" id="bm-st">Thông minh ★</span></div>
+  <div style="font-size:11px;color:var(--mt);margin-bottom:6px">Mức độ phân tích logic, thuật toán &amp; phản biện:</div>
+  <div class="g3" style="margin-bottom:10px">
+    <button id="tm-fast" onclick="setThink4g('fast')">⚡ Siêu tốc</button>
+    <button id="tm-smart" class="act" onclick="setThink4g('smart')">🧠 Thông minh ★</button>
+    <button id="tm-expert" onclick="setThink4g('expert')">🔬 Chuyên gia</button>
+  </div>
+  <div style="font-size:11px;color:var(--mt);margin-bottom:6px">Tách giọng Mic &amp; Nhại lại giọng thật của anh (0.25s):</div>
+  <div class="g3" style="margin-bottom:6px">
+    <button id="mm-off" class="act" onclick="setMimic4g('off')">Tắt nhại</button>
+    <button id="mm-cute" onclick="setMimic4g('cute')">🦜 Nhại Cute</button>
+    <button id="mm-exact" onclick="setMimic4g('exact')">🎙 Nhại Y Hệt</button>
+    <button id="mm-robot" onclick="setMimic4g('robot')">🤖 Nhại Robot</button>
+    <button id="mm-deep" onclick="setMimic4g('deep')">🔊 Nhại Trầm</button>
+    <button class="ok" onclick="window.open('/remote/brain/owner_sample.wav?key='+encodeURIComponent(KEY),'_blank')">⬇ Mẫu WAV</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="chd"><h3>Kho Kiến Thức Riêng (Nạp Online &lt;1 giây)</h3><span class="bdg" id="kb-cnt">0 mục</span></div>
+  <input id="kb-title" type="text" placeholder="Tiêu đề (VD: Lịch làm việc, Quy tắc, Kiến thức kỹ thuật...)" style="margin-bottom:6px">
+  <textarea id="kb-body" rows="3" placeholder="Dán nội dung kiến thức, ghi chú, thông số hoặc lập luận muốn Otto học ngay lập tức..." style="width:100%;background:#040710;color:#fff;border:1px solid #334155;border-radius:11px;padding:10px;font-size:13px;outline:none;margin-bottom:8px;font-family:inherit"></textarea>
+  <div class="g2" style="margin-bottom:8px">
+    <button class="p" onclick="addKb4g()">Nạp kiến thức ngay</button>
+    <button class="d" onclick="clearKb4g()">Xóa toàn bộ kho</button>
+  </div>
+  <div id="kb-list" style="font-size:12px;color:var(--mt);display:flex;flex-direction:column;gap:6px"></div>
+</div>
+
+<div class="card">
   <div class="chd"><h3>Quản lý Wi-Fi Otto (Mang đi / Về quê)</h3><span class="bdg" id="wf-cur">Wi-Fi: --</span></div>
   <div class="sub" id="wf-saved" style="margin-bottom:8px">Đã lưu: --</div>
   <div class="row" style="margin-bottom:6px">
@@ -2330,6 +2360,49 @@ async function cmd(path,body){
 }
 function playMusic(){const q=$('song').value.trim();if(!q){v('log','Vui lòng nhập tên bài hát hoặc dán link YouTube!');return;}cmd('/api/music',{action:'play',song:q});}
 function setAf4g(m){[0,1,2,3].forEach(i=>{const b=$('af-'+i);if(b)b.classList.toggle('act',i===m);});cmd('/api/soul',{audio_filter:m});}
+function markBrainModes(tm,mm){
+  ['fast','smart','expert'].forEach(k=>{const b=$('tm-'+k);if(b)b.classList.toggle('act',k===tm);});
+  ['off','cute','exact','robot','deep'].forEach(k=>{const b=$('mm-'+k);if(b)b.classList.toggle('act',k===mm);});
+  const tn={fast:'Siêu tốc',smart:'Thông minh ★',expert:'Chuyên gia'}[tm]||tm;
+  v('bm-st',mm&&mm!=='off'?(tn+' • Nhại '+mm):tn);
+}
+async function setThink4g(tm){
+  const r=await fetch('/remote/brain/mode?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({think_mode:tm})});
+  const d=await r.json();if(d.ok){markBrainModes(d.think_mode,d.mimic_mode);v('log','Đã đổi tư duy AI: '+d.think_mode);}
+}
+async function setMimic4g(mm){
+  const r=await fetch('/remote/brain/mode?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mimic_mode:mm})});
+  const d=await r.json();if(d.ok){markBrainModes(d.think_mode,d.mimic_mode);v('log',mm==='off'?'Đã tắt nhại giọng, quay lại Otto AI':'Đã bật Nhại Giọng ('+mm+') — anh nói thử đi!');}
+}
+async function loadKb4g(){
+  try{
+    const r=await fetch('/remote/brain/knowledge?key='+encodeURIComponent(KEY));
+    const d=await r.json();
+    if(!d.ok)return;
+    markBrainModes(d.think_mode||'smart',d.mimic_mode||'off');
+    v('kb-cnt',(d.count||0)+' mục');
+    const box=$('kb-list');if(!box)return;
+    if(!d.items||!d.items.length){box.innerHTML='<div>Chưa có kiến thức nạp riêng. Dán vào trên là Otto nhớ ngay trong &lt;1 giây!</div>';return;}
+    box.innerHTML=d.items.map(it=>'<div style="background:rgba(255,255,255,.04);border:1px solid var(--bd);border-radius:10px;padding:8px;display:flex;justify-content:space-between;gap:8px;align-items:flex-start"><div style="min-width:0;flex:1"><b style="color:#67e8f9;font-size:12px">'+it.title.replace(/</g,'&lt;')+'</b><div style="font-size:11px;color:var(--mt);margin-top:2px">'+it.content.slice(0,140).replace(/</g,'&lt;')+(it.content.length>140?'...':'')+'</div></div><button class="d" style="padding:4px 8px;font-size:11px" onclick="delKb4g(\''+it.id+'\')">Xóa</button></div>').join('');
+  }catch(e){}
+}
+async function addKb4g(){
+  const title=$('kb-title').value.trim()||'Kiến thức mới',content=$('kb-body').value.trim();
+  if(!content){v('log','Hãy dán nội dung kiến thức trước!');return;}
+  const r=await fetch('/remote/brain/knowledge?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',title,content})});
+  const d=await r.json();
+  if(d.ok){$('kb-title').value='';$('kb-body').value='';v('log','Đã nạp kiến thức vào Otto ngay lập tức!');loadKb4g();}
+}
+async function delKb4g(id){
+  await fetch('/remote/brain/knowledge?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delete',id})});
+  loadKb4g();
+}
+async function clearKb4g(){
+  if(!confirm('Xóa toàn bộ kho kiến thức đã nạp?'))return;
+  await fetch('/remote/brain/knowledge?key='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'clear'})});
+  loadKb4g();
+}
+loadKb4g();
 function quickSong(q){$('song').value=q;playMusic();}
 function doSeek(s){cmd('/api/music',{action:'seek',sec:parseInt(s,10)||0});}
 function seekRel(d){cmd('/api/music',{action:'seek_rel',delta:d});}
@@ -3002,9 +3075,21 @@ def create_app() -> web.Application:
         app.router.add_post("/voice", brain_mod.handle_voice_post)
         app.router.add_get("/identity", brain_mod.handle_identity_get)
         app.router.add_post("/identity", brain_mod.handle_identity_post)
+        app.router.add_get("/knowledge", brain_mod.handle_knowledge_get)
+        app.router.add_post("/knowledge", brain_mod.handle_knowledge_post)
+        app.router.add_post("/mode", brain_mod.handle_brain_mode_post)
+        app.router.add_get("/owner_sample.wav", brain_mod.handle_owner_sample_get)
+        app.router.add_get("/remote/brain/knowledge", brain_mod.handle_knowledge_get)
+        app.router.add_post("/remote/brain/knowledge", brain_mod.handle_knowledge_post)
+        app.router.add_post("/remote/brain/mode", brain_mod.handle_brain_mode_post)
+        app.router.add_get("/remote/brain/owner_sample.wav", brain_mod.handle_owner_sample_get)
         app.router.add_route("OPTIONS", "/voices", handle_remote_options)
         app.router.add_route("OPTIONS", "/voice", handle_remote_options)
         app.router.add_route("OPTIONS", "/identity", handle_remote_options)
+        app.router.add_route("OPTIONS", "/knowledge", handle_remote_options)
+        app.router.add_route("OPTIONS", "/mode", handle_remote_options)
+        app.router.add_route("OPTIONS", "/remote/brain/knowledge", handle_remote_options)
+        app.router.add_route("OPTIONS", "/remote/brain/mode", handle_remote_options)
     return app
 
 

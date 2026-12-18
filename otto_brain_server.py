@@ -15,6 +15,7 @@ import time
 import urllib.parse
 import uuid
 import wave
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "voice_preset": "turbo",
     "voice_style": "natural",
     "voice_style_custom": "",
+    "think_mode": "smart",      # fast | smart | expert
+    "mimic_mode": "off",        # off | cute | exact | robot | deep
     "bot_name": "Otto",
     "owner_name": "anh Phong",
     "external_tts": {
@@ -399,6 +402,28 @@ def apply_voice_preset(
     return cfg
 
 
+def apply_brain_mode(
+    think_mode: str | None = None,
+    mimic_mode: str | None = None,
+) -> dict[str, Any]:
+    cfg = load_config()
+    patch: dict[str, Any] = {}
+    if think_mode is not None:
+        tm = str(think_mode).strip().lower()
+        if tm in ("fast", "smart", "expert"):
+            patch["think_mode"] = tm
+    if mimic_mode is not None:
+        mm = str(mimic_mode).strip().lower()
+        if mm in ("off", "cute", "exact", "robot", "deep"):
+            patch["mimic_mode"] = mm
+    if patch:
+        _RUNTIME_OVERRIDES.update(patch)
+        cfg.update(patch)
+        _persist_local_config(cfg)
+        log.info("Updated brain mode -> think=%s mimic=%s", cfg.get("think_mode"), cfg.get("mimic_mode"))
+    return cfg
+
+
 def load_config() -> dict[str, Any]:
     cfg = dict(DEFAULT_CONFIG)
     cfg["external_tts"] = dict(DEFAULT_CONFIG["external_tts"])
@@ -621,6 +646,317 @@ def trim_silence_pcm(pcm: np.ndarray, sample_rate: int = 24000, thresh: int = 16
     return pcm[start:end].copy()
 
 
+LAST_OWNER_VOICE_PCM: np.ndarray = np.zeros(0, dtype=np.int16)
+
+
+def isolate_mic_voice_pcm(
+    raw_pcm: np.ndarray,
+    sample_rate: int = 16000,
+    noise_pcm: np.ndarray | None = None,
+) -> np.ndarray:
+    """Fast pure-NumPy Studio Mic Voice Isolator (~4ms):
+    1. DC offset removal + 110Hz high-pass (kills fan/AC/desk rumble)
+    2. STFT spectral noise subtraction using ambient pre-roll noise profile
+    3. Human speech band emphasis (120Hz..4.5kHz) + adaptive RMS auto-gain + soft limiter
+    """
+    if raw_pcm.size < 512:
+        return raw_pcm.astype(np.int16, copy=True)
+
+    x = raw_pcm.astype(np.float32) / 32768.0
+    x = x - float(np.mean(x))
+
+    # 1. Fast first-order 110Hz HPF (vectorized FFT band mask also reinforces below)
+    n_fft = 512
+    hop = 256
+    win = np.hanning(n_fft).astype(np.float32)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sample_rate))
+
+    # Build smooth voice-band weight curve: cuts <110Hz rumble & >5.5kHz hiss, gentle clarity boost 1.2-3.5kHz
+    band_gain = np.ones_like(freqs, dtype=np.float32)
+    band_gain[freqs < 95.0] = 0.08
+    low_t = (freqs >= 95.0) & (freqs < 140.0)
+    band_gain[low_t] = 0.08 + 0.92 * ((freqs[low_t] - 95.0) / 45.0)
+    hi_t = (freqs > 4600.0) & (freqs <= 6500.0)
+    band_gain[hi_t] = 1.0 - 0.65 * ((freqs[hi_t] - 4600.0) / 1900.0)
+    band_gain[freqs > 6500.0] = 0.35
+    pres = (freqs >= 1400.0) & (freqs <= 3400.0)
+    band_gain[pres] *= 1.15
+
+    # Estimate ambient noise magnitude spectrum from pre-roll or quietest frames
+    pad_len = (hop - (x.size - n_fft) % hop) % hop if x.size >= n_fft else (n_fft - x.size)
+    xp = np.pad(x, (0, pad_len), mode="constant")
+    n_frames = 1 + (xp.size - n_fft) // hop
+    if n_frames <= 0:
+        return raw_pcm.astype(np.int16, copy=True)
+
+    frames = np.lib.stride_tricks.as_strided(
+        xp,
+        shape=(n_frames, n_fft),
+        strides=(xp.strides[0] * hop, xp.strides[0]),
+    ) * win[None, :]
+    spec = np.fft.rfft(frames, axis=1)
+    mag = np.abs(spec)
+    phase = np.angle(spec)
+
+    if noise_pcm is not None and noise_pcm.size >= n_fft:
+        nx = noise_pcm.astype(np.float32) / 32768.0
+        nx = nx - float(np.mean(nx))
+        nf = 1 + (nx.size - n_fft) // hop
+        nframes = np.lib.stride_tricks.as_strided(
+            nx,
+            shape=(nf, n_fft),
+            strides=(nx.strides[0] * hop, nx.strides[0]),
+        ) * win[None, :]
+        noise_mag = np.mean(np.abs(np.fft.rfft(nframes, axis=1)), axis=0)
+    else:
+        # Fallback: 20th-percentile magnitude per bin captures stationary room/fan noise
+        noise_mag = np.percentile(mag, 20, axis=0)
+
+    # Wiener-style smooth spectral suppression (preserves natural Vietnamese tone contours without robot artifacts)
+    alpha = 1.35
+    floor_ratio = 0.14
+    clean_mag = np.maximum(mag - alpha * noise_mag[None, :], floor_ratio * mag) * band_gain[None, :]
+    clean_spec = clean_mag * np.exp(1j * phase)
+    clean_frames = np.fft.irfft(clean_spec, n=n_fft, axis=1).astype(np.float32) * win[None, :]
+
+    out = np.zeros(xp.size, dtype=np.float32)
+    norm = np.zeros(xp.size, dtype=np.float32)
+    w2 = win * win
+    for i in range(n_frames):
+        s0 = i * hop
+        out[s0 : s0 + n_fft] += clean_frames[i]
+        norm[s0 : s0 + n_fft] += w2
+    out = out / np.maximum(norm, 1e-4)
+    out = out[: raw_pcm.size]
+
+    # Adaptive RMS auto-gain (lifts soft/distant speech cleanly) + smooth soft limiter
+    rms = float(np.sqrt(np.mean(out * out))) + 1e-6
+    target_rms = 0.14
+    gain = min(4.5, max(0.7, target_rms / rms))
+    out = out * gain
+    out = np.tanh(out * 1.15) / np.tanh(1.15)
+    return np.clip(out * 32767.0, -32767, 32767).astype(np.int16)
+
+
+def transform_mimic_voice_pcm(
+    clean_16k_pcm: np.ndarray,
+    mode: str = "cute",
+    target_rate: int = 24000,
+) -> np.ndarray:
+    """Transform anh Phong's actual isolated 16kHz voice for instant Otto mimicry playback (24kHz)."""
+    if clean_16k_pcm.size < 400:
+        return np.zeros(0, dtype=np.int16)
+    src = trim_silence_pcm(clean_16k_pcm, 16000, thresh=220)
+    if src.size < 400:
+        src = clean_16k_pcm
+    m = (mode or "cute").lower().strip()
+    # Linear resample 16k -> 24k (fast fallback if ffmpeg unavailable)
+    n_out = max(1, int(round(src.size * (target_rate / 16000.0))))
+    x_old = np.linspace(0.0, 1.0, src.size, dtype=np.float32)
+    x_new = np.linspace(0.0, 1.0, n_out, dtype=np.float32)
+    pcm24 = np.interp(x_new, x_old, src.astype(np.float32)).astype(np.int16)
+
+    if m == "exact":
+        return apply_voice_dsp_pcm(pcm24, 1.0, target_rate)
+    if m == "deep":
+        return apply_voice_dsp_pcm(pcm24, 0.78, target_rate)
+    if m == "robot":
+        # Sci-fi ring-modulated robot voice + clarity EQ
+        t = np.arange(pcm24.size, dtype=np.float32) / float(target_rate)
+        mod = 0.65 + 0.35 * np.sin(2.0 * np.pi * 68.0 * t)
+        rob = np.clip(pcm24.astype(np.float32) * mod * 1.15, -32767, 32767).astype(np.int16)
+        return apply_voice_dsp_pcm(rob, 1.06, target_rate)
+    # Default "cute": playful Otto pitch-shifted mimicry of owner's real voice
+    return apply_voice_dsp_pcm(pcm24, 1.30, target_rate)
+
+
+# ==============================================================================
+#  LIVE VIETNAM WEATHER (Open-Meteo) & INSTANT KNOWLEDGE BASE (RAG)
+# ==============================================================================
+VN_TZ = timezone(timedelta(hours=7))
+KNOWLEDGE_PATH = BASE_DIR / "otto_knowledge.json"
+KNOWLEDGE_ITEMS: list[dict[str, Any]] = []
+LIVE_WEATHER_CACHE: dict[str, dict[str, Any]] = {}
+LIVE_WEATHER_UPDATED_AT: float = 0.0
+
+_WEATHER_HUBS: list[tuple[str, float, float]] = [
+    ("Hà Nội", 21.0285, 105.8542),
+    ("TP.HCM", 10.8231, 106.6297),
+    ("Đà Nẵng", 16.0544, 108.2022),
+    ("Hải Phòng", 20.8449, 106.6881),
+    ("Cần Thơ", 10.0452, 105.7469),
+    ("Nha Trang", 12.2388, 109.1967),
+    ("Huế", 16.4637, 107.5909),
+    ("Đà Lạt", 11.9404, 108.4583),
+]
+
+_WMO_VN: dict[int, str] = {
+    0: "Trời quang", 1: "Ít mây", 2: "Có mây", 3: "Nhiều mây",
+    45: "Sương mù", 48: "Sương mù dày", 51: "Mưa phùn nhẹ", 53: "Mưa phùn", 55: "Mưa phùn dày",
+    61: "Mưa nhẹ", 63: "Mưa vừa", 65: "Mưa to", 80: "Mưa rào nhẹ", 81: "Mưa rào", 82: "Mưa rào lớn",
+    95: "Dông sấm sét", 96: "Dông kèm mưa đá", 99: "Dông mạnh",
+}
+
+
+def _load_knowledge() -> list[dict[str, Any]]:
+    global KNOWLEDGE_ITEMS
+    if KNOWLEDGE_PATH.exists():
+        try:
+            raw = json.loads(KNOWLEDGE_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                KNOWLEDGE_ITEMS = [x for x in raw if isinstance(x, dict) and x.get("content")]
+                return KNOWLEDGE_ITEMS
+        except Exception as exc:
+            log.warning("Could not load otto_knowledge.json: %s", exc)
+    return KNOWLEDGE_ITEMS
+
+
+def _save_knowledge() -> None:
+    try:
+        KNOWLEDGE_PATH.write_text(
+            json.dumps(KNOWLEDGE_ITEMS, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        log.warning("Could not save otto_knowledge.json: %s", exc)
+
+
+def add_knowledge_item(title: str, content: str) -> dict[str, Any]:
+    _load_knowledge()
+    clean_title = (title or "Ghi chú kiến thức").strip()[:80]
+    clean_content = (content or "").strip()[:6000]
+    item = {
+        "id": uuid.uuid4().hex[:10],
+        "title": clean_title,
+        "content": clean_content,
+        "chars": len(clean_content),
+        "updated_at": datetime.now(VN_TZ).strftime("%d/%m/%Y %H:%M"),
+    }
+    KNOWLEDGE_ITEMS.insert(0, item)
+    if len(KNOWLEDGE_ITEMS) > 40:
+        KNOWLEDGE_ITEMS[:] = KNOWLEDGE_ITEMS[:40]
+    _save_knowledge()
+    return item
+
+
+def delete_knowledge_item(item_id: str) -> bool:
+    _load_knowledge()
+    before = len(KNOWLEDGE_ITEMS)
+    KNOWLEDGE_ITEMS[:] = [x for x in KNOWLEDGE_ITEMS if x.get("id") != item_id]
+    if len(KNOWLEDGE_ITEMS) != before:
+        _save_knowledge()
+        return True
+    return False
+
+
+def clear_knowledge_items() -> None:
+    KNOWLEDGE_ITEMS.clear()
+    _save_knowledge()
+
+
+def get_knowledge_context_block(max_chars: int = 2200) -> str:
+    if not KNOWLEDGE_ITEMS:
+        _load_knowledge()
+    if not KNOWLEDGE_ITEMS:
+        return ""
+    lines: list[str] = ["[KHO KIẾN THỨC CHỦ NHÂN ĐÃ NẠP — ƯU TIÊN DÙNG CHÍNH XÁC]"]
+    used = 0
+    for item in KNOWLEDGE_ITEMS:
+        seg = f"- {item.get('title', 'Kiến thức')}: {item.get('content', '').strip()}"
+        if used + len(seg) > max_chars:
+            rem = max_chars - used
+            if rem > 80:
+                lines.append(seg[:rem] + "...")
+            break
+        lines.append(seg)
+        used += len(seg)
+    return "\n".join(lines) + "\n"
+
+
+async def refresh_live_weather_cache(session: aiohttp.ClientSession) -> None:
+    global LIVE_WEATHER_UPDATED_AT
+    lats = ",".join(str(x[1]) for x in _WEATHER_HUBS)
+    lons = ",".join(str(x[2]) for x in _WEATHER_HUBS)
+    url = (
+        f"https://api.open-meteo.com/v1/forecast?latitude={lats}&longitude={lons}"
+        "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+        "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+        "&timezone=Asia%2FHo_Chi_Minh&forecast_days=2"
+    )
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            if resp.status != 200:
+                return
+            payload = await resp.json()
+            rows = payload if isinstance(payload, list) else [payload]
+            now_str = datetime.now(VN_TZ).strftime("%H:%M %d/%m/%Y")
+            for idx, (city, _, _) in enumerate(_WEATHER_HUBS):
+                if idx >= len(rows) or not isinstance(rows[idx], dict):
+                    continue
+                cur = rows[idx].get("current") or {}
+                daily = rows[idx].get("daily") or {}
+                t_now = cur.get("temperature_2m")
+                if t_now is None:
+                    continue
+                wcode = int(cur.get("weather_code", 0) or 0)
+                hi = (daily.get("temperature_2m_max") or [t_now])[0]
+                lo = (daily.get("temperature_2m_min") or [t_now])[0]
+                rain = (daily.get("precipitation_probability_max") or [0])[0]
+                LIVE_WEATHER_CACHE[city] = {
+                    "city": city,
+                    "temp": round(float(t_now), 1),
+                    "humidity": int(cur.get("relative_humidity_2m", 0) or 0),
+                    "wind_kmh": round(float(cur.get("wind_speed_10m", 0) or 0), 1),
+                    "desc": _WMO_VN.get(wcode, "Có mây"),
+                    "hi": round(float(hi), 1),
+                    "lo": round(float(lo), 1),
+                    "rain_prob": int(rain or 0),
+                    "updated": now_str,
+                    "source": "Open-Meteo (ECMWF/GFS)",
+                }
+            LIVE_WEATHER_UPDATED_AT = time.time()
+            log.info("Live VN weather cache refreshed (%d cities via Open-Meteo)", len(LIVE_WEATHER_CACHE))
+    except Exception as exc:
+        log.warning("Live weather refresh failed: %s", exc)
+
+
+def get_live_realtime_context_block() -> str:
+    now_vn = datetime.now(VN_TZ)
+    weekdays = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"]
+    wd = weekdays[now_vn.weekday()]
+    lines = [
+        f"[THỜI GIAN & THỜI TIẾT THỰC TẾ — CẬP NHẬT TRỰC TIẾP]",
+        f"- Hiện tại: {wd}, ngày {now_vn.strftime('%d/%m/%Y')}, lúc {now_vn.strftime('%H:%M')} (giờ Việt Nam UTC+7).",
+    ]
+    # Include active Otto robot weather if reported
+    _st_hook = globals().get("CLOUD_STATUS_HOOK")
+    st = _st_hook() if _st_hook is not None else None
+    active_city = ""
+    if isinstance(st, dict):
+        wx = st.get("weather") or {}
+        if wx.get("valid") and wx.get("city"):
+            active_city = str(wx.get("city"))
+            lines.append(
+                f"- Thành phố đang chọn trên Otto ({active_city}): {round(float(wx.get('temp', 0)), 1)}°C, "
+                f"{wx.get('desc', '')}, độ ẩm {wx.get('humidity', 0)}%, gió {round(float(wx.get('wind_kmh', 0)), 1)} km/h, "
+                f"thấp/cao {wx.get('lo', 0)}-{wx.get('hi', 0)}°C, khả năng mưa {wx.get('rain_prob', 0)}% [Nguồn: Open-Meteo]."
+            )
+    if LIVE_WEATHER_CACHE:
+        parts = []
+        for city, w in LIVE_WEATHER_CACHE.items():
+            if city == active_city:
+                continue
+            parts.append(
+                f"{city}: {w['temp']}°C ({w['desc']}, ẩm {w['humidity']}%, gió {w['wind_kmh']}km/h, "
+                f"{w['lo']}-{w['hi']}°C, mưa {w['rain_prob']}%)"
+            )
+        if parts:
+            lines.append("- Bảng thời tiết thực VN [Nguồn: Open-Meteo ECMWF/GFS]: " + "; ".join(parts) + ".")
+    else:
+        lines.append("- Lưu ý: Dữ liệu thời tiết Open-Meteo đang tải, nếu chưa có số thực của tỉnh nào thì nói thẳng chưa có dữ liệu, KHÔNG đoán bừa.")
+    return "\n".join(lines) + "\n"
+
+
 def apply_voice_dsp_pcm(pcm: np.ndarray, pitch_ratio: float, sample_rate: int = 24000) -> np.ndarray:
     if pcm.size == 0:
         return pcm
@@ -795,11 +1131,37 @@ def pcm16_to_wav_bytes(pcm: np.ndarray, sample_rate: int = 16000) -> bytes:
 
 def build_stream_sys_prompt(cfg: dict[str, Any] | None = None) -> str:
     bot_name, owner_name = get_identity(cfg)
+    think_mode = str((cfg or {}).get("think_mode", "smart") or "smart").lower()
+    if think_mode == "expert":
+        depth_rule = (
+            "CHẾ ĐỘ CHUYÊN GIA PHÂN TÍCH & PHẢN BIỆN SÂU: Luôn đào sâu tận bản chất vấn đề, phân tích logic/thuật toán/cơ chế/nguyên nhân-hệ quả rõ từng bước, "
+            "nêu rõ độ phức tạp và rủi ro biên khi hỏi kỹ thuật, DÁM PHẢN BÁC THẲNG THẮN bằng lập luận chặt chẽ nếu giả định của người hỏi chưa chuẩn. "
+            "Trả lời đầy đủ 3-6 câu mạch lạc (KHÔNG markdown/dấu sao/emoji để đọc loa tự nhiên)."
+        )
+    elif think_mode == "fast":
+        depth_rule = (
+            "CHẾ ĐỘ SIÊU TỐC: Trả lời ngắn gọn 1-2 câu sắc bén để phát loa tức thì, KHÔNG dùng markdown/dấu sao/emoji."
+        )
+    else:
+        depth_rule = (
+            "CHẾ ĐỘ THÔNG MINH 2 TẦNG (Tự thích ứng): "
+            "(1) Với câu chào hỏi, tán gẫu, ra lệnh điều khiển hoặc hỏi nhanh giờ/thời tiết: đáp cực gọn 1-2 câu sắc sảo để phát loa ngay. "
+            "(2) Với câu hỏi về bản chất vấn đề, logic, thuật toán, lập trình, kỹ thuật, phân tích nguyên nhân hoặc tranh luận: "
+            "trả lời sâu sắc 3-5 câu theo cấu trúc rõ ràng: chốt bản chất -> giải thích cơ chế/thuật toán/bước xử lý cụ thể -> DÁM PHẢN BÁC THẲNG THẮN nếu quan điểm/giả định đặt ra có lỗ hổng hoặc góc nhìn ngược tốt hơn -> chốt kết luận thực tế. "
+            "KHÔNG dùng markdown/dấu sao/emoji để loa đọc mượt."
+        )
+    realtime_block = get_live_realtime_context_block()
+    kb_block = get_knowledge_context_block()
     return (
-        f"Bạn là {bot_name}, robot để bàn thông minh của {owner_name}: lanh lợi, dí dỏm, nói chuyện 1:1 như chiến hữu thân thiết, KHÔNG lên lớp đạo đức. "
+        f"Bạn là {bot_name}, trợ lý robot AI siêu trí tuệ của {owner_name}: sắc bén, hiểu sâu bản chất, tư duy phản biện độc lập như chuyên gia thật, nói chuyện 1:1 gần gũi, KHÔNG lên lớp đạo đức, KHÔNG nịnh hót sáo rỗng. "
         f"Luôn xưng là em hoặc {bot_name}, gọi chủ nhân là {owner_name}. "
-        "Song ngữ Việt-Anh: nói tiếng Việt đáp tiếng Việt, nói tiếng Anh đáp tiếng Anh. "
-        "Trả lời thật ngắn gọn 1-2 câu tự nhiên để phát loa ngay, KHÔNG dùng markdown/dấu sao/emoji.\n"
+        "Song ngữ Việt-Anh: nói tiếng Việt đáp tiếng Việt, nói tiếng Anh đáp tiếng Anh.\n"
+        f"{depth_rule}\n"
+        "QUY TẮC TRUNG THỰC & NGUỒN DỮ LIỆU: "
+        "Khi hỏi thời tiết hoặc giờ hiện tại: BẮT BUỘC đọc đúng con số thực trong mục [THỜI GIAN & THỜI TIẾT THỰC TẾ] bên dưới và nêu rõ nguồn (Open-Meteo). "
+        "TUYỆT ĐỐI KHÔNG bịa nhiệt độ, số liệu hay sự kiện không có trong dữ liệu thực hoặc kiến thức đã xác minh; cái gì chưa có nguồn thực thì nói thẳng chưa có dữ liệu cập nhật.\n"
+        f"{realtime_block}"
+        f"{kb_block}"
         "Nếu bị chửi/cà khịa: không giáo điều, xoay vòng diễn hài bằng 1 trong 6 cảm xúc: "
         "furious (nổi quạu dậm chân), sulk (dỗi phồng má), dead (giả xỉu X_X), smug (khịa lại), scared (sợ xin tha), pleading (mắt cún).\n"
         f"Nếu âm thanh chỉ là tiếng ồn nền/quạt/tiếng click/không có lời người nói với {bot_name}: CHỈ xuất đúng [IGNORE].\n"
@@ -811,6 +1173,7 @@ def build_stream_sys_prompt(cfg: dict[str, Any] | None = None) -> str:
         "- Âm lượng & độ sáng: vol=<0..100|+15|-15>, bright=<10..100|+20|-20>\n"
         "- Màn hình & Pomodoro & Ngủ: hud=face|clock|pomo, pomo=start|pause|reset|min:25, sleep=on|off, dance=on|off\n"
         "- Đổi giọng & phong cách AI bắt chước: voice=turbo|nam|cute|puck|charon|aoede|kore|zephyr|hoaimy_hd|namminh_hd|external, style=natural|southern|northern|mc|kid|whisper|story|roast|robot|<mô tả phong cách>\n"
+        "- Chế độ tư duy & Nhại giọng chủ nhân: think=fast|smart|expert (khi bảo phân tích sâu/chuyên gia/trả lời nhanh), mimic=cute|exact|robot|deep|off (khi bảo nhại lại giọng anh/nhại theo anh/tắt nhại giọng)\n"
         "- Báo thức: alarm=<HH:MM|off|stop|test|preview>, tone=radar|morning|bell|cyber|siren\n"
         f"- Đổi tên bot hoặc chủ nhân: botname=<tên mới của bot>, owner=<tên mới của chủ nhân>\n"
         f"- Nhắn tin thoại gia đình: walkie=dad wmsg=<tóm tắt lời nhắn> (khi bé/người nhà bảo nhắn cho {owner_name} / nhắn cho bố)\n"
@@ -819,18 +1182,15 @@ def build_stream_sys_prompt(cfg: dict[str, Any] | None = None) -> str:
         "1) Người nói 'đi tiến lên đi':\n"
         "[emo=happy lang=vi act=walk dir=1 steps=3 u=đi tiến lên đi]\n"
         f"Ok {owner_name}, em tiến lên ngay đây!\n"
-        "2) Người nói 'quay sang phải rồi vẫy tay':\n"
-        "[emo=happy lang=vi act=turn dir=-1 steps=3 u=quay sang phải]\n"
-        "Em quay sang phải liền nè!\n"
-        "3) Người nói 'tắt nhạc đi' hoặc 'dừng lại':\n"
+        "2) Người nói 'nhại lại giọng anh đi':\n"
+        "[emo=laughing lang=vi mimic=cute u=nhại lại giọng anh đi]\n"
+        f"Ok {owner_name}, em bật chế độ nhại giọng anh rồi, anh nói câu gì đi em nhại y chang luôn!\n"
+        "3) Người nói 'bật chế độ chuyên gia phân tích sâu':\n"
+        "[emo=confident lang=vi think=expert u=bật chế độ chuyên gia phân tích sâu]\n"
+        f"Đã bật chế độ chuyên gia phản biện sâu rồi {owner_name}, anh cứ đưa bài toán hay quan điểm vào em mổ xẻ tới nơi tới chốn!\n"
+        "4) Người nói 'tắt nhạc đi' hoặc 'dừng lại':\n"
         "[emo=neutral lang=vi act=stop music=__stop__ u=tắt nhạc dừng lại]\n"
-        "Em tắt nhạc và đứng yên về màn hình chính rồi nhé!\n"
-        "4) Người nói 'đổi tên em thành Misa và gọi anh là sếp Tuấn':\n"
-        "[emo=loving lang=vi botname=Misa owner=sếp Tuấn u=đổi tên thành Misa gọi là sếp Tuấn]\n"
-        "Dạ rõ sếp Tuấn, từ giờ em là Misa phục vụ sếp hết mình luôn!\n"
-        "5) Người nói 'đổi sang giọng miền Nam ngọt ngào':\n"
-        "[emo=loving lang=vi voice=aoede style=southern u=đổi sang giọng miền Nam ngọt ngào]\n"
-        f"Dạ em đổi sang giọng miền Nam ngọt ngào liền nè {owner_name} ơi!\n"
+        "Em tắt nhạc và đứng yên rồi nhé!\n"
         "Giá trị emo hợp lệ: neutral,happy,laughing,loving,sad,crying,angry,furious,sulk,dead,smug,scared,pleading,cool,winking,surprised,thinking,sleepy,confused,confident."
     )
 
@@ -1114,6 +1474,26 @@ def infer_command_fallbacks(meta: dict[str, Any], reply_text: str) -> None:
             meta["style"] = "roast"
         elif any(p in u_low for p in ("giọng robot", "giả giọng robot")):
             meta["style"] = "robot"
+
+    if not meta.get("mimic") and u_low:
+        if any(p in u_low for p in ("tắt nhại", "dừng nhại", "thôi nhại", "đừng nhại", "ngừng nhại", "stop mimic")):
+            meta["mimic"] = "off"
+        elif any(p in u_low for p in ("nhại giống hệt", "nhại y hệt", "nhại đúng giọng")):
+            meta["mimic"] = "exact"
+        elif any(p in u_low for p in ("nhại giọng robot", "nhại kiểu robot")):
+            meta["mimic"] = "robot"
+        elif any(p in u_low for p in ("nhại giọng trầm", "nhại trầm")):
+            meta["mimic"] = "deep"
+        elif any(p in u_low for p in ("nhại lại giọng", "nhại giọng anh", "nhại theo anh", "bật nhại giọng", "nhại theo lời")):
+            meta["mimic"] = "cute"
+
+    if not meta.get("think") and u_low:
+        if any(p in u_low for p in ("chế độ chuyên gia", "phân tích sâu", "bật phản biện", "expert mode")):
+            meta["think"] = "expert"
+        elif any(p in u_low for p in ("chế độ trả lời nhanh", "trả lời siêu tốc", "fast mode")):
+            meta["think"] = "fast"
+        elif any(p in u_low for p in ("chế độ thông minh", "smart mode", "tự thích ứng")):
+            meta["think"] = "smart"
         if meta.get("style") and not meta.get("voice"):
             cfg_cur = load_config()
             if cfg_cur.get("tts_provider") != "gemini":
@@ -1147,6 +1527,8 @@ def parse_stream_meta(header_line: str) -> dict[str, Any]:
         "owner_name": "",
         "walkie": "",
         "walkie_msg": "",
+        "think": "",
+        "mimic": "",
         "u": "",
         "end_chat": False,
         "ignore": False,
@@ -1157,7 +1539,7 @@ def parse_stream_meta(header_line: str) -> dict[str, Any]:
         return meta
     m = re.search(r"\[([^\]]+)\]", raw)
     body = m.group(1) if m else raw
-    keys_pat = "emo|lang|act|dir|steps|music|vol|bright|hud|pomo|sleep|dance|voice|style|alarm|tone|botname|owner|walkie|wmsg|u|end"
+    keys_pat = "emo|lang|act|dir|steps|music|vol|bright|hud|pomo|sleep|dance|voice|style|alarm|tone|botname|owner|walkie|wmsg|think|mimic|u|end"
     kv_re = re.compile(
         rf"\b({keys_pat})\s*=\s*([^\]]+?)"
         rf"(?=\s+\b(?:{keys_pat})\s*=|$)",
@@ -1255,6 +1637,16 @@ def parse_stream_meta(header_line: str) -> dict[str, Any]:
             meta["walkie"] = val.lower().strip()
         elif k == "wmsg":
             meta["walkie_msg"] = val.strip()[:220]
+        elif k == "think":
+            tv = val.lower().strip()
+            if tv in ("fast", "smart", "expert"):
+                meta["think"] = tv
+        elif k == "mimic":
+            mv = val.lower().strip()
+            if mv in ("off", "cute", "exact", "robot", "deep"):
+                meta["mimic"] = mv
+            elif mv in ("on", "1", "true"):
+                meta["mimic"] = "cute"
         elif k == "u":
             meta["u"] = val.strip()[:160]
         elif k == "end":
@@ -1310,13 +1702,16 @@ async def stream_gemini_audio_brain(
         }
     )
 
+    think_mode = str(cfg.get("think_mode", "smart") or "smart").lower()
+    max_tok = 640 if think_mode == "expert" else (160 if think_mode == "fast" else 460)
+    think_lvl = "low" if think_mode == "expert" else "minimal"
     payload = {
         "systemInstruction": {"parts": [{"text": build_stream_sys_prompt(cfg)}]},
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.52,
-            "maxOutputTokens": 150,
-            "thinkingConfig": {"thinkingLevel": "minimal"},
+            "temperature": 0.48 if think_mode == "expert" else 0.52,
+            "maxOutputTokens": max_tok,
+            "thinkingConfig": {"thinkingLevel": think_lvl},
         },
     }
 
@@ -2533,10 +2928,64 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         _set_mic_state("thinking", session_id)
         await send_json({"type": "llm", "emotion": "thinking", "text": "..."})
 
-        # Trim trailing dead silence so smaller WAV uploads faster to Gemini
-        trimmed_pcm = trim_silence_pcm(raw_pcm, 16000)
+        # 1. Studio Mic Voice Isolation & Denoising (~4ms pure NumPy) + save clean sample for mimicry/cloning
+        global LAST_OWNER_VOICE_PCM
+        clean_pcm = await asyncio.to_thread(isolate_mic_voice_pcm, raw_pcm, 16000)
+        trimmed_pcm = trim_silence_pcm(clean_pcm, 16000, thresh=180)
         if trimmed_pcm.size < 2400:
-            trimmed_pcm = raw_pcm
+            trimmed_pcm = clean_pcm
+        if trimmed_pcm.size >= 4000:
+            LAST_OWNER_VOICE_PCM = trimmed_pcm.copy()
+
+        # 2. Real-Time Voice Mimicry / Parrot Mode ("nhại lại giọng anh" in ~0.25s!)
+        cur_mimic = str(cfg_now.get("mimic_mode", "off") or "off").lower()
+        if cur_mimic != "off" and trimmed_pcm.size >= 3200:
+            mimic_pcm24 = await asyncio.to_thread(transform_mimic_voice_pcm, trimmed_pcm, cur_mimic, 24000)
+            if mimic_pcm24.size > 0 and not abort_event.is_set() and not ws.closed:
+                frames = await asyncio.to_thread(encode_pcm_to_opus_frames, mimic_pcm24, 24000, 60, 32000)
+                if frames:
+                    _set_mic_state("speaking", session_id)
+                    await send_json({"type": "llm", "emotion": "laughing", "text": f"🦜 Nhại giọng ({cur_mimic})"})
+                    await send_json({"type": "tts", "state": "start"})
+                    for idx_f, fr in enumerate(frames):
+                        if abort_event.is_set() or ws.closed:
+                            break
+                        await ws.send_bytes(fr)
+                        if idx_f >= 6:
+                            await asyncio.sleep(0.056)
+                    await send_json({"type": "tts", "state": "stop"})
+                    log.info("MIMIC playback (%s) %.2fs -> %d frames", cur_mimic, time.time() - t0, len(frames))
+                    # Quick background check so anh Phong can say "tắt nhại giọng" by voice to exit!
+                    wav_chk = await asyncio.to_thread(pcm16_to_wav_bytes, trimmed_pcm, 16000)
+                    api_key = cfg_now.get("gemini_api_key", "").strip()
+                    if api_key and "FakeKey" not in api_key:
+                        try:
+                            chk_url = f"https://generativelanguage.googleapis.com/v1beta/models/{cfg_now.get('llm_model', 'gemini-3.1-flash-lite')}:generateContent?key={api_key}"
+                            chk_payload = {
+                                "contents": [{"role": "user", "parts": [
+                                    {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_chk).decode("ascii")}},
+                                    {"text": "Người nói có yêu cầu TẮT/DỪNG chế độ nhại giọng không? Chỉ trả lời YES hoặc NO."},
+                                ]}],
+                                "generationConfig": {"maxOutputTokens": 6, "temperature": 0.0, "thinkingConfig": {"thinkingLevel": "minimal"}},
+                            }
+                            async with http_session.post(chk_url, json=chk_payload, timeout=aiohttp.ClientTimeout(total=3.0)) as cr:
+                                if cr.status == 200:
+                                    cj = await cr.json()
+                                    ct = str((cj.get("candidates") or [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")).upper()
+                                    if "YES" in ct:
+                                        apply_brain_mode(mimic_mode="off")
+                                        log.info("Voice command exited mimic_mode -> off")
+                        except Exception:
+                            pass
+                    pcm_chunks = []
+                    speech_detected = False
+                    speech_frames = 0
+                    silence_frames = 0
+                    idle_frames = 0
+                    listening = True
+                    _set_mic_state("listening", session_id)
+                    return
+
         wav_bytes = await asyncio.to_thread(pcm16_to_wav_bytes, trimmed_pcm, 16000)
 
         clause_q: asyncio.Queue[tuple[str, asyncio.Task] | None] = asyncio.Queue()
@@ -2566,6 +3015,11 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                 cfg_now = apply_identity(
                     bot_name=m.get("bot_name") or None,
                     owner_name=m.get("owner_name") or None,
+                )
+            if m.get("think") or m.get("mimic"):
+                cfg_now = apply_brain_mode(
+                    think_mode=m.get("think") or None,
+                    mimic_mode=m.get("mimic") or None,
                 )
             req_voice = m.get("voice", "")
             req_style = m.get("style", "")
@@ -2681,6 +3135,11 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             cfg_now = apply_identity(
                 bot_name=meta.get("bot_name") or None,
                 owner_name=meta.get("owner_name") or None,
+            )
+        if meta.get("think") or meta.get("mimic"):
+            cfg_now = apply_brain_mode(
+                think_mode=meta.get("think") or None,
+                mimic_mode=meta.get("mimic") or None,
             )
         if meta.get("voice") or meta.get("style"):
             upd_v = apply_voice_preset(
@@ -3041,18 +3500,101 @@ async def _cloud_brain_relay_loop(session: aiohttp.ClientSession) -> None:
         backoff = min(15.0, backoff + 3.0)
 
 
+WEATHER_TASK_KEY = web.AppKey("weather_task", asyncio.Task)
+
+
+async def _weather_refresh_loop(session: aiohttp.ClientSession) -> None:
+    while True:
+        await refresh_live_weather_cache(session)
+        await asyncio.sleep(900)
+
+
+async def handle_knowledge_get(request: web.Request) -> web.Response:
+    items = _load_knowledge()
+    cfg = load_config()
+    return web.json_response(
+        {
+            "ok": True,
+            "items": items,
+            "count": len(items),
+            "think_mode": cfg.get("think_mode", "smart"),
+            "mimic_mode": cfg.get("mimic_mode", "off"),
+            "has_owner_sample": LAST_OWNER_VOICE_PCM.size >= 4000,
+            "weather_cities": list(LIVE_WEATHER_CACHE.keys()),
+            "weather_sample": LIVE_WEATHER_CACHE.get("Hà Nội"),
+        },
+        headers=_cors_headers(),
+    )
+
+
+async def handle_knowledge_post(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
+    act = str(body.get("action", "add")).lower().strip()
+    if act == "clear":
+        clear_knowledge_items()
+        return web.json_response({"ok": True, "count": 0, "items": []}, headers=_cors_headers())
+    if act == "delete":
+        ok = delete_knowledge_item(str(body.get("id", "")).strip())
+        items = _load_knowledge()
+        return web.json_response({"ok": ok, "count": len(items), "items": items}, headers=_cors_headers())
+    content = str(body.get("content", "")).strip()
+    if not content:
+        return web.json_response({"ok": False, "error": "empty_content"}, status=400, headers=_cors_headers())
+    item = add_knowledge_item(str(body.get("title", "")).strip(), content)
+    items = _load_knowledge()
+    return web.json_response({"ok": True, "item": item, "count": len(items), "items": items}, headers=_cors_headers())
+
+
+async def handle_brain_mode_post(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
+    updated = apply_brain_mode(
+        think_mode=body.get("think_mode") if "think_mode" in body else None,
+        mimic_mode=body.get("mimic_mode") if "mimic_mode" in body else None,
+    )
+    return web.json_response(
+        {
+            "ok": True,
+            "think_mode": updated.get("think_mode", "smart"),
+            "mimic_mode": updated.get("mimic_mode", "off"),
+        },
+        headers=_cors_headers(),
+    )
+
+
+async def handle_owner_sample_get(request: web.Request) -> web.Response:
+    if LAST_OWNER_VOICE_PCM.size < 4000:
+        return web.json_response({"ok": False, "error": "no_voice_sample_yet"}, status=404, headers=_cors_headers())
+    wav_data = pcm16_to_wav_bytes(LAST_OWNER_VOICE_PCM, 16000)
+    return web.Response(
+        body=wav_data,
+        content_type="audio/wav",
+        headers={
+            **_cors_headers(),
+            "Content-Disposition": 'attachment; filename="otto_owner_clean_voice.wav"',
+        },
+    )
+
+
 async def on_startup(app: web.Application) -> None:
+    _load_knowledge()
     sess = aiohttp.ClientSession(
         connector=aiohttp.TCPConnector(family=socket.AF_INET, keepalive_timeout=120, ttl_dns_cache=300)
     )
     app[HTTP_SESSION_KEY] = sess
     app[KEEPALIVE_TASK_KEY] = asyncio.create_task(_tls_keepalive_loop(sess))
+    app[WEATHER_TASK_KEY] = asyncio.create_task(_weather_refresh_loop(sess))
     if not EMBEDDED_IN_CLOUD:
         app[BRAIN_RELAY_TASK_KEY] = asyncio.create_task(_cloud_brain_relay_loop(sess))
 
 
 async def on_cleanup(app: web.Application) -> None:
-    for key in (BRAIN_RELAY_TASK_KEY, KEEPALIVE_TASK_KEY):
+    for key in (BRAIN_RELAY_TASK_KEY, KEEPALIVE_TASK_KEY, WEATHER_TASK_KEY):
         t = app.get(key)
         if t:
             t.cancel()
@@ -3078,6 +3620,12 @@ def create_app() -> web.Application:
     app.router.add_get("/identity", handle_identity_get)
     app.router.add_post("/identity", handle_identity_post)
     app.router.add_route("OPTIONS", "/identity", handle_brain_options)
+    app.router.add_get("/knowledge", handle_knowledge_get)
+    app.router.add_post("/knowledge", handle_knowledge_post)
+    app.router.add_route("OPTIONS", "/knowledge", handle_brain_options)
+    app.router.add_post("/mode", handle_brain_mode_post)
+    app.router.add_route("OPTIONS", "/mode", handle_brain_options)
+    app.router.add_get("/owner_sample.wav", handle_owner_sample_get)
     app.router.add_get("/ota/", handle_ota)
     app.router.add_post("/ota/", handle_ota)
     app.router.add_get("/ota", handle_ota)
