@@ -1954,7 +1954,10 @@ async def handle_remote_cmd(request: web.Request) -> web.Response:
     if not path.startswith("/api/"):
         return web.json_response({"ok": False, "error": "invalid_path"}, status=400, headers=_cors_headers())
 
-    is_readonly = (path == "/api/dances" and isinstance(body, dict) and body.get("action") in ("list", "get"))
+    is_readonly = (
+        (path == "/api/dances" and isinstance(body, dict) and body.get("action") in ("list", "get"))
+        or (path == "/api/wifi" and isinstance(body, dict) and body.get("action") == "list")
+    )
     lk = _get_active_lock(key)
     client_id = str(payload.get("client_id") or request.headers.get("X-Client-Id") or "").strip()
     if lk is not None and not is_readonly and client_id != lk["holder_id"]:
@@ -2012,13 +2015,16 @@ async def handle_remote_cmd(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(exc)}, status=502, headers=_cors_headers())
 
 
-REMOTE_WEB_HTML = """<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><title>Otto Cloud Remote 4G v3</title>
+REMOTE_WEB_HTML = """<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><title>Otto Studio Pro · 4G Remote</title>
 <style>
-:root{--bg:#060913;--card:rgba(15,23,42,.88);--bd:rgba(148,163,184,.18);--cy:#00f0ff;--bl:#38bdf8;--gn:#10b981;--rd:#f43f5e;--yl:#fbbf24;--tx:#f1f5f9;--mt:#94a3b8}
+:root{--bg:#050811;--card:rgba(13,20,36,.9);--bd:rgba(148,163,184,.16);--cy:#22d3ee;--bl:#38bdf8;--gn:#10b981;--rd:#f43f5e;--yl:#fbbf24;--tx:#f8fafc;--mt:#94a3b8}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:radial-gradient(ellipse 90% 35% at 50% -5%,rgba(0,240,255,.15),transparent 60%),var(--bg);color:var(--tx);font-family:'Segoe UI',system-ui,sans-serif;padding:13px;max-width:520px;margin:auto}
-.hd{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;padding:11px 13px;background:var(--card);border:1px solid var(--bd);border-radius:16px}
-.hd b{font-size:1rem;letter-spacing:.03em;color:var(--cy)}
+body{background:radial-gradient(ellipse 90% 34% at 50% -4%,rgba(34,211,238,.16),transparent 62%),radial-gradient(ellipse 55% 28% at 96% 18%,rgba(16,185,129,.1),transparent 60%),var(--bg);color:var(--tx);font-family:'Segoe UI',system-ui,sans-serif;padding:13px;max-width:520px;margin:auto}
+.hd{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;padding:11px 13px;background:var(--card);border:1px solid rgba(34,211,238,.26);border-radius:18px;box-shadow:0 10px 28px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.07)}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.logo-box{width:40px;height:40px;border-radius:13px;background:linear-gradient(145deg,#0f213d,#071124);border:1px solid rgba(34,211,238,.42);display:flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:0 4px 16px rgba(34,211,238,.22)}
+.hd b{font-size:1rem;letter-spacing:.04em;background:linear-gradient(92deg,#fff 8%,#67e8f9 55%,#34d399 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+.pro{font-size:9px;font-weight:900;letter-spacing:.08em;padding:2px 6px;border-radius:6px;background:rgba(34,211,238,.16);border:1px solid rgba(34,211,238,.42);color:#67e8f9;margin-left:5px;vertical-align:middle}
 .st{padding:4px 10px;border-radius:99px;font-size:11px;font-weight:800;background:#1e293b}
 .on{background:rgba(16,185,129,.22);color:#6ee7b7;border:1px solid rgba(52,211,153,.45)}
 .off{background:rgba(244,63,94,.22);color:#fda4af;border:1px solid rgba(251,113,133,.45)}
@@ -2058,7 +2064,12 @@ input[type=range]{width:100%;accent-color:var(--cy);margin:4px 0}
 #log{font-size:12px;color:var(--mt);text-align:center;min-height:18px;margin-bottom:10px}
 </style></head><body>
 <div class="hd">
-  <div><b>OTTO REMOTE 4G v3</b><div style="font-size:11px;color:var(--mt)">Cloud 24/7 &bull; YouTube &bull; 5 Chuông &bull; 6 Giọng AI</div></div>
+  <div class="brand">
+    <div class="logo-box">
+      <svg width="28" height="28" viewBox="0 0 40 40" fill="none"><defs><linearGradient id="og" x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#67e8f9"/><stop offset="55%" stop-color="#22d3ee"/><stop offset="100%" stop-color="#34d399"/></linearGradient></defs><line x1="20" y1="3.5" x2="20" y2="9" stroke="url(#og)" stroke-width="2.4" stroke-linecap="round"/><circle cx="20" cy="3.5" r="2.2" fill="#67e8f9"/><rect x="3.5" y="16" width="3.2" height="9" rx="1.6" fill="url(#og)"/><rect x="33.3" y="16" width="3.2" height="9" rx="1.6" fill="url(#og)"/><rect x="7" y="9" width="26" height="23" rx="8.5" fill="#071226" stroke="url(#og)" stroke-width="2.2"/><rect x="10.5" y="13.5" width="19" height="12.5" rx="4.5" fill="#020612" stroke="rgba(103,232,249,.35)" stroke-width="1"/><path d="M13.8 19.6c0-1.6 1.2-2.6 2.5-2.6s2.5 1 2.5 2.6" stroke="#67e8f9" stroke-width="2.2" stroke-linecap="round"/><path d="M21.2 19.6c0-1.6 1.2-2.6 2.5-2.6s2.5 1 2.5 2.6" stroke="#34d399" stroke-width="2.2" stroke-linecap="round"/><path d="M17.2 28.4c1.5 1.2 4.1 1.2 5.6 0" stroke="#67e8f9" stroke-width="1.8" stroke-linecap="round"/></svg>
+    </div>
+    <div><b>OTTO STUDIO</b><span class="pro">4G PRO</span><div style="font-size:11px;color:var(--mt)">By Phong &bull; Lọc Âm DSP &bull; YouTube &bull; Cloud 24/7</div></div>
+  </div>
   <span id="st" class="st off">OFFLINE</span>
 </div>
 <div class="pills">
@@ -2211,6 +2222,31 @@ input[type=range]{width:100%;accent-color:var(--cy);margin:4px 0}
   </div>
 </div>
 
+<div class="card">
+  <div class="chd"><h3>Lọc Âm Studio DSP (Trong trẻo &amp; Chống rè)</h3><span class="bdg" id="af-st">Trong trẻo</span></div>
+  <div class="g2">
+    <button id="af-1" class="act" onclick="setAf4g(1)">✨ Trong trẻo ★</button>
+    <button id="af-2" onclick="setAf4g(2)">🎵 Ấm áp (Nhạc)</button>
+    <button id="af-3" onclick="setAf4g(3)">🗣 Giọng rõ chữ</button>
+    <button id="af-0" onclick="setAf4g(0)">🔈 Gốc (Tắt lọc)</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="chd"><h3>Quản lý Wi-Fi Otto (Mang đi / Về quê)</h3><span class="bdg" id="wf-cur">Wi-Fi: --</span></div>
+  <div class="sub" id="wf-saved" style="margin-bottom:8px">Đã lưu: --</div>
+  <div class="row" style="margin-bottom:6px">
+    <input id="wf-ssid" placeholder="Tên Wi-Fi 2.4 GHz ở nhà/quê">
+    <input id="wf-pass" placeholder="Mật khẩu Wi-Fi">
+  </div>
+  <div class="g2">
+    <button class="ok" onclick="addWifi4g(false)">Lưu sẵn Wi-Fi</button>
+    <button class="p" onclick="addWifi4g(true)">Lưu &amp; Nối ngay</button>
+    <button class="w" onclick="wifiAp4g('ap_mode')">Mở AP Otto-WiFi</button>
+    <button class="d" onclick="wifiAp4g('forget_current_and_ap')">Ngắt Wi-Fi (Test về quê)</button>
+  </div>
+</div>
+
 <script>
 const $=id=>document.getElementById(id);
 const v=(id,x)=>{const el=$(id);if(el)el.textContent=x;};
@@ -2250,7 +2286,14 @@ async function sync(){
       if(low)$('lowbat').textContent='⚠️ Pin Otto yếu còn '+s.battery+'% — hãy cắm sạc ngay!';
       v('pill-vol','Loa: '+(s.volume??'--')+'%');
       v('p-emo',s.emotion||'--');
-      v('log','IP nhà: '+(s.ip||'-')+' | Wi-Fi: '+(s.rssi??'-')+' dBm'+(s.dancing?' | Đang nhảy':''));
+      v('log','IP nhà: '+(s.ip||'-')+' | Wi-Fi: '+(s.ssid||'-')+' ('+(s.rssi??'-')+' dBm)'+(s.dancing?' | Đang nhảy':''));
+      if(s.ssid)v('wf-cur',s.ssid);
+      if(Array.isArray(s.saved_ssids))v('wf-saved','Đã lưu ('+s.saved_ssids.length+'): '+(s.saved_ssids.join(', ')||'Chưa có'));
+      if(typeof s.audio_filter==='number'){
+        const afNames=['Gốc','Trong trẻo ★','Ấm áp','Giọng rõ chữ'];
+        v('af-st',afNames[s.audio_filter]||'Trong trẻo');
+        [0,1,2,3].forEach(i=>{const b=$('af-'+i);if(b)b.classList.toggle('act',i===s.audio_filter);});
+      }
       if(s.music){
         const m=s.music;
         v('np-t',m.playing?(m.title||'Đang phát nhạc...'):'Chưa phát bài nào');
@@ -2286,6 +2329,7 @@ async function cmd(path,body){
   }catch(e){v('log','Lỗi mạng');return {ok:false};}
 }
 function playMusic(){const q=$('song').value.trim();if(!q){v('log','Vui lòng nhập tên bài hát hoặc dán link YouTube!');return;}cmd('/api/music',{action:'play',song:q});}
+function setAf4g(m){[0,1,2,3].forEach(i=>{const b=$('af-'+i);if(b)b.classList.toggle('act',i===m);});cmd('/api/soul',{audio_filter:m});}
 function quickSong(q){$('song').value=q;playMusic();}
 function doSeek(s){cmd('/api/music',{action:'seek',sec:parseInt(s,10)||0});}
 function seekRel(d){cmd('/api/music',{action:'seek_rel',delta:d});}
@@ -2298,6 +2342,18 @@ function saveAlarm(forceOn){
   cmd('/api/alarm',{action:'set',enabled:$('alm-en').checked,hour:h,minute:m,tone:curTone});
 }
 function alarmAct(a){cmd('/api/alarm',{action:a,tone:curTone});}
+function addWifi4g(doReboot){
+  const ssid=$('wf-ssid').value.trim(),password=$('wf-pass').value;
+  if(!ssid){v('log','Vui lòng nhập tên Wi-Fi 2.4 GHz!');return;}
+  cmd('/api/wifi',{action:'add',ssid,password,reboot:!!doReboot}).then(d=>{if(d&&d.ok){$('wf-ssid').value='';$('wf-pass').value='';}});
+}
+function wifiAp4g(action){
+  const msg=action==='forget_current_and_ap'
+    ?'Ngắt & quên Wi-Fi hiện tại để Otto mở AP Otto-WiFi-XXXX (test mang về quê)?'
+    :'Đưa Otto vào chế độ phát Wi-Fi Otto-WiFi-XXXX (192.168.4.1)?';
+  if(!confirm(msg))return;
+  cmd('/api/wifi',{action});
+}
 async function loadWeather(c){
   const city=c||$('wx-city').value||'hanoi';
   try{
