@@ -1293,7 +1293,7 @@ async def stream_gemini_audio_brain(
         candidates.append("gemini-3.1-flash-lite")
 
     contents: list[dict[str, Any]] = []
-    for turn in history[-10:]:
+    for turn in history[-6:]:
         contents.append({"role": turn["role"], "parts": [{"text": turn["text"]}]})
     contents.append(
         {
@@ -1305,7 +1305,7 @@ async def stream_gemini_audio_brain(
                         "data": base64.b64encode(wav_bytes).decode("ascii"),
                     }
                 },
-                {"text": "Đáp ngay đúng định dạng."},
+                {"text": "Đáp ngay, ngắn gọn."},
             ],
         }
     )
@@ -1314,8 +1314,8 @@ async def stream_gemini_audio_brain(
         "systemInstruction": {"parts": [{"text": build_stream_sys_prompt(cfg)}]},
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.55,
-            "maxOutputTokens": 220,
+            "temperature": 0.52,
+            "maxOutputTokens": 150,
             "thinkingConfig": {"thinkingLevel": "minimal"},
         },
     }
@@ -1333,7 +1333,9 @@ async def stream_gemini_audio_brain(
     async def _flush_clauses(force: bool = False) -> None:
         nonlocal clause_buf
         while True:
-            min_len = 8 if not full_reply_parts else 16
+            is_first = not full_reply_parts
+            min_len = 4 if is_first else 14
+            max_len = 26 if is_first else 55
             m = re.search(r"([.!?;,\n])(?:\s+|$)", clause_buf)
             if m and m.end() >= min_len:
                 piece = _clean_spoken(clause_buf[: m.end()])
@@ -1341,10 +1343,11 @@ async def stream_gemini_audio_brain(
                 if piece:
                     full_reply_parts.append(piece)
                     await on_clause(piece)
-            elif len(clause_buf) >= 65:
-                cut = clause_buf.rfind(" ", 25, 65)
+            elif len(clause_buf) >= max_len:
+                min_cut = 12 if is_first else 22
+                cut = clause_buf.rfind(" ", min_cut, max_len)
                 if cut < 0:
-                    cut = 65
+                    cut = max_len
                 piece = _clean_spoken(clause_buf[:cut])
                 clause_buf = clause_buf[cut:].lstrip()
                 if piece:
@@ -2530,15 +2533,28 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         _set_mic_state("thinking", session_id)
         await send_json({"type": "llm", "emotion": "thinking", "text": "..."})
 
-        wav_bytes = await asyncio.to_thread(pcm16_to_wav_bytes, raw_pcm, 16000)
+        # Trim trailing dead silence so smaller WAV uploads faster to Gemini
+        trimmed_pcm = trim_silence_pcm(raw_pcm, 16000)
+        if trimmed_pcm.size < 2400:
+            trimmed_pcm = raw_pcm
+        wav_bytes = await asyncio.to_thread(pcm16_to_wav_bytes, trimmed_pcm, 16000)
 
-        clause_q: asyncio.Queue[str | None] = asyncio.Queue()
+        clause_q: asyncio.Queue[tuple[str, asyncio.Task] | None] = asyncio.Queue()
         opus_q: asyncio.Queue[tuple[str, list[bytes]] | None] = asyncio.Queue()
         meta_holder: dict[str, Any] = {"lang": "vi", "emotion": "happy"}
         tts_started = False
         ttfa_sec = 0.0
-        use_single_tts = cfg_now.get("tts_provider", "gtts").lower() in ("gemini", "external", "edge")
+        use_single_tts = cfg_now.get("tts_provider", "gtts").lower() in ("gemini", "external")
         buffered_clauses: list[str] = []
+        tts_prefetch_tasks: list[asyncio.Task] = []
+
+        def _spawn_clause_tts(text_piece: str) -> asyncio.Task:
+            lang_now = meta_holder.get("lang", "vi")
+            task = asyncio.create_task(
+                synthesize_speech_pcm(http_session, cfg_now, text_piece, lang_now)
+            )
+            tts_prefetch_tasks.append(task)
+            return task
 
         async def on_meta(m: dict[str, Any]) -> None:
             nonlocal cfg_now, use_single_tts
@@ -2560,7 +2576,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                 )
                 if updated:
                     cfg_now = updated
-                    use_single_tts = cfg_now.get("tts_provider", "gtts").lower() in ("gemini", "external", "edge")
+                    use_single_tts = cfg_now.get("tts_provider", "gtts").lower() in ("gemini", "external")
             await send_json({"type": "llm", "emotion": m["emotion"], "text": ""})
 
         async def on_clause(clause: str) -> None:
@@ -2569,19 +2585,24 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             if use_single_tts:
                 buffered_clauses.append(clause)
             else:
-                await clause_q.put(clause)
+                # Start TTS synthesis immediately in parallel while earlier clauses are playing!
+                await clause_q.put((clause, _spawn_clause_tts(clause)))
 
         async def tts_worker() -> None:
             enc = OpusStreamEncoder(sample_rate=24000, frame_ms=60, bitrate=32000)
             pushed_any = False
             try:
                 while True:
-                    clause = await clause_q.get()
-                    if clause is None or abort_event.is_set() or ws.closed:
+                    item = await clause_q.get()
+                    if item is None or abort_event.is_set() or ws.closed:
                         break
-                    pcm = await synthesize_speech_pcm(
-                        http_session, cfg_now, clause, meta_holder.get("lang", "vi")
-                    )
+                    clause, tts_task = item
+                    try:
+                        pcm = await tts_task
+                    except asyncio.CancelledError:
+                        break
+                    except Exception:
+                        pcm = np.zeros(0, dtype=np.int16)
                     if pcm.size > 0 and not abort_event.is_set() and not ws.closed:
                         frames = await asyncio.to_thread(enc.push, pcm)
                         pushed_any = True
@@ -2592,6 +2613,9 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                     if tail_frames:
                         await opus_q.put(("", tail_frames))
             finally:
+                for t in tts_prefetch_tasks:
+                    if not t.done():
+                        t.cancel()
                 await opus_q.put(None)
 
         async def speaker_worker() -> None:
@@ -2614,8 +2638,8 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                         break
                     await ws.send_bytes(frame)
                     frame_idx += 1
-                    if frame_idx >= 4:
-                        await asyncio.sleep(0.055)
+                    if frame_idx >= 6:
+                        await asyncio.sleep(0.056)
 
         t_tts_task = asyncio.create_task(tts_worker())
         t_spk_task = asyncio.create_task(speaker_worker())
@@ -2625,7 +2649,8 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                 http_session, cfg_now, wav_bytes, history, on_meta, on_clause, abort_event
             )
             if use_single_tts and buffered_clauses and not meta.get("ignore") and not abort_event.is_set():
-                await clause_q.put(" ".join(buffered_clauses))
+                joined = " ".join(buffered_clauses)
+                await clause_q.put((joined, _spawn_clause_tts(joined)))
         finally:
             await clause_q.put(None)
 
@@ -2857,14 +2882,15 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                 elif speech_detected:
                     pcm_chunks.append(pcm)
                     silence_frames += 1
-                    silence_limit = 11 if speech_frames < 14 else 9
+                    # Ultra-snappy VAD end-of-speech: 300-360ms instead of 540-660ms
+                    silence_limit = 6 if speech_frames < 12 else 5
                     if speech_frames >= min_speech and silence_frames >= silence_limit:
                         listening = False
                         flush_and_respond()
                 else:
                     pcm_chunks.append(pcm)
-                    if len(pcm_chunks) > 6:
-                        pcm_chunks = pcm_chunks[-6:]
+                    if len(pcm_chunks) > 3:
+                        pcm_chunks = pcm_chunks[-3:]
                     idle_frames += 1
                     if (music_paused or not robot_hands_free) and idle_frames >= 120:
                         listening = False
