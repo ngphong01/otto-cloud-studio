@@ -3523,7 +3523,7 @@ async def handle_knowledge_get(request: web.Request) -> web.Response:
             "weather_cities": list(LIVE_WEATHER_CACHE.keys()),
             "weather_sample": LIVE_WEATHER_CACHE.get("Hà Nội"),
         },
-        headers=_cors_headers(),
+        headers=_brain_cors(),
     )
 
 
@@ -3531,28 +3531,28 @@ async def handle_knowledge_post(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
-        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_brain_cors())
     act = str(body.get("action", "add")).lower().strip()
     if act == "clear":
         clear_knowledge_items()
-        return web.json_response({"ok": True, "count": 0, "items": []}, headers=_cors_headers())
+        return web.json_response({"ok": True, "count": 0, "items": []}, headers=_brain_cors())
     if act == "delete":
         ok = delete_knowledge_item(str(body.get("id", "")).strip())
         items = _load_knowledge()
-        return web.json_response({"ok": ok, "count": len(items), "items": items}, headers=_cors_headers())
+        return web.json_response({"ok": ok, "count": len(items), "items": items}, headers=_brain_cors())
     content = str(body.get("content", "")).strip()
     if not content:
-        return web.json_response({"ok": False, "error": "empty_content"}, status=400, headers=_cors_headers())
+        return web.json_response({"ok": False, "error": "empty_content"}, status=400, headers=_brain_cors())
     item = add_knowledge_item(str(body.get("title", "")).strip(), content)
     items = _load_knowledge()
-    return web.json_response({"ok": True, "item": item, "count": len(items), "items": items}, headers=_cors_headers())
+    return web.json_response({"ok": True, "item": item, "count": len(items), "items": items}, headers=_brain_cors())
 
 
 async def handle_brain_mode_post(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
-        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_cors_headers())
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400, headers=_brain_cors())
     updated = apply_brain_mode(
         think_mode=body.get("think_mode") if "think_mode" in body else None,
         mimic_mode=body.get("mimic_mode") if "mimic_mode" in body else None,
@@ -3563,19 +3563,19 @@ async def handle_brain_mode_post(request: web.Request) -> web.Response:
             "think_mode": updated.get("think_mode", "smart"),
             "mimic_mode": updated.get("mimic_mode", "off"),
         },
-        headers=_cors_headers(),
+        headers=_brain_cors(),
     )
 
 
 async def handle_owner_sample_get(request: web.Request) -> web.Response:
     if LAST_OWNER_VOICE_PCM.size < 4000:
-        return web.json_response({"ok": False, "error": "no_voice_sample_yet"}, status=404, headers=_cors_headers())
+        return web.json_response({"ok": False, "error": "no_voice_sample_yet"}, status=404, headers=_brain_cors())
     wav_data = pcm16_to_wav_bytes(LAST_OWNER_VOICE_PCM, 16000)
     return web.Response(
         body=wav_data,
         content_type="audio/wav",
         headers={
-            **_cors_headers(),
+            **_brain_cors(),
             "Content-Disposition": 'attachment; filename="otto_owner_clean_voice.wav"',
         },
     )
