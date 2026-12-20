@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/ngphong01/otto-cloud-studio/releases/latest">
-    <img src="https://img.shields.io/badge/Download-OttoStudio.apk%20(v3.3.2)-10b981?style=for-the-badge&logo=android&logoColor=white&labelColor=0f172a" alt="Download APK" />
+    <img src="https://img.shields.io/badge/Download-OttoStudio.apk%20(v3.7.0)-10b981?style=for-the-badge&logo=android&logoColor=white&labelColor=0f172a" alt="Download APK" />
   </a>
   <img src="https://img.shields.io/badge/Python-3.12-38bdf8?style=for-the-badge&logo=python&logoColor=white&labelColor=0f172a" alt="Python 3.12" />
   <img src="https://img.shields.io/badge/Docker-Ready-0ea5e9?style=for-the-badge&logo=docker&logoColor=white&labelColor=0f172a" alt="Docker" />
@@ -31,7 +31,7 @@
 
 Tải trực tiếp gói cài đặt **OttoStudio.apk** tại mục [GitHub Releases](https://github.com/ngphong01/otto-cloud-studio/releases/latest) hoặc tải nhanh 1 chạm:
 
-- **Link GitHub Releases:** [OttoStudio.apk (v3.3.2)](https://github.com/ngphong01/otto-cloud-studio/releases/latest/download/OttoStudio.apk)
+- **Link GitHub Releases:** [OttoStudio.apk (v3.7.0)](https://github.com/ngphong01/otto-cloud-studio/releases/latest/download/OttoStudio.apk)
 - **Link Cloud dự phòng:** [https://otto-youtube-cloud.onrender.com/apk](https://otto-youtube-cloud.onrender.com/apk)
 
 ---
